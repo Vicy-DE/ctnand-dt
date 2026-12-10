@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * ctnand.dtso - raw NAND of the Cubietruck (Allwinner A20) for Debian's
+ * unmodified kernel and its unmodified sun7i-a20-cubietruck.dtb.
+ *
+ * Build:  make    (= dtc -I dts -O dtb -o ctnand.dtbo ctnand.dtso; no -@ needed)
+ *
+ * Constraints (see README.md):
+ * - Debian's DTB has no __symbols__, so every fragment uses target-path and
+ *   the overlay references only its own labels (resolved via __local_fixups__).
+ * - It is applied by U-Boot's libfdt (extlinux "fdtoverlays") or merged into
+ *   a DTB with fdtoverlay; Debian's kernel has CONFIG_OF_OVERLAY off.
+ * - The NFC node in the base DTB already carries clocks and the DMA channel
+ *   (dmas = <&dma SUN4I_DMA_DEDICATED 3>, dma-names = "rxtx"); nothing to add.
+ * - The partition table is generated from layout.json by gen-layout.py;
+ *   the ECC values below are compared with layout.json by check-overlay.sh.
+ */
+
+/dts-v1/;
+/plugin/;
+
+/ {
+	/*
+	 * NAND pin groups. sun7i-a20.dtsi defines none, so they are added here,
+	 * under names of our own so that they never merge into a base group.
+	 * Function "nand0" = mux 2 on port C (pinctrl-sun4i-a10.c).
+	 */
+	fragment@0 {
+		target-path = "/soc/pinctrl@1c20800";
+
+		__overlay__ {
+			/* NWE, NALE, NCLE, NRE#, NDQ0-7, NWP (as muxed by U-Boot and the BSP) */
+			ctnand_pins: ctnand-pins {
+				pins = "PC0", "PC1", "PC2", "PC5",
+				       "PC8", "PC9", "PC10", "PC11",
+				       "PC12", "PC13", "PC14", "PC15",
+				       "PC16";
+				function = "nand0";
+			};
+
+			/* NCE0 */
+			ctnand_cs0_pin: ctnand-cs0-pin {
+				pins = "PC4";
+				function = "nand0";
+			};
+
+			/* NRB0 */
+			ctnand_rb0_pin: ctnand-rb0-pin {
+				pins = "PC6";
+				function = "nand0";
+			};
+		};
+	};
+
+	fragment@1 {
+		target-path = "/soc/nand-controller@1c03000";
+
+		/*
+		 * The label gives the controller node a phandle (copied into the
+		 * base node on merge) for nand-ecc-engine below.
+		 */
+		ctnand_nfc: __overlay__ {
+			pinctrl-names = "default";
+			pinctrl-0 = <&ctnand_pins>, <&ctnand_cs0_pin>, <&ctnand_rb0_pin>;
+			/* same values as the base node; lets dtc check reg of nand@0 */
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "okay";
+
+			nand@0 {
+				reg = <0>;			/* CE0 */
+				allwinner,rb = <0>;		/* RB0 */
+				/*
+				 * On-host ECC engine (the NFC's BCH). Equivalent to the
+				 * deprecated nand-ecc-mode = "hw" in the 6.12 bindings.
+				 */
+				nand-ecc-engine = <&ctnand_nfc>;
+				/* pinned, no nand-ecc-maximize: U-Boot must read the same format */
+				nand-ecc-strength = <40>;
+				nand-ecc-step-size = <1024>;
+				/* table in the last 4 blocks, outside every partition */
+				nand-on-flash-bbt;
+
+				/include/ "generated/ctnand-partitions.dtsi"
+			};
+		};
+	};
+};

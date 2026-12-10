@@ -1,0 +1,118 @@
+{
+  "_about": [
+    "Single source of truth for the Cubietruck raw-NAND flash layout.",
+    "Units: physical erase blocks of 2 MiB; block ranges are inclusive.",
+    "Byte offsets and sizes are stated as well; gen-layout.py refuses to run if they do not",
+    "match the block numbers. Edit this file, then run 'make' and 'make check' and commit",
+    "this file, generated/ and ctnand.dtbo together.",
+    "Write protection is stated separately for the two readers of this file: 'linux' and the",
+    "partitions' read_only for the Linux overlay, 'uboot' for U-Boot. See 'Boot-chain",
+    "partitions: writable from Linux' in README.md."
+  ],
+  "id": "ctnand-mlc-1",
+
+  "chip": {
+    "model": "SK Hynix H27UCG8T2ATR-BC",
+    "id_bytes": "ad de 94 da 74 c4",
+    "cell": "MLC",
+    "page_size": 8192,
+    "oob_size": 640,
+    "pages_per_block": 256,
+    "block_size": "0x200000",
+    "blocks": 4096,
+    "size": "0x200000000"
+  },
+
+  "ecc": {
+    "_about": "Linux sunxi_nand (6.12) and U-Boot sunxi_nand must agree on all of this.",
+    "engine": "on-host",
+    "algo": "bch",
+    "strength": 40,
+    "step_size": 1024,
+    "maximize": false,
+    "user_bytes_per_step": 4,
+    "ecc_bytes_per_step": 70,
+    "scrambling": true,
+    "on_flash_bbt": true
+  },
+
+  "linux": {
+    "_about": "boot_chain_read_only is the one switch for the DT property 'read-only' on the boot_chain partitions; they carry no read_only of their own. false = writable, guarded by tooling (only ctnand-bootchain writes them); true = the kernel refuses writes.",
+    "boot_chain": ["spl", "uboot"],
+    "boot_chain_read_only": false
+  },
+
+  "partitions": [
+    {
+      "name": "spl",
+      "first_block": 0, "last_block": 3,
+      "offset": "0x0", "size": "0x800000",
+      "content": "SPL in BROM boot0 format"
+    },
+    {
+      "name": "uboot",
+      "first_block": 4, "last_block": 7,
+      "offset": "0x800000", "size": "0x800000",
+      "content": "U-Boot proper, copies at blocks 4 and 6"
+    },
+    {
+      "name": "bootenv",
+      "first_block": 8, "last_block": 11,
+      "offset": "0x1000000", "size": "0x800000",
+      "read_only": false,
+      "content": "reserved for the bootloader"
+    },
+    {
+      "name": "boot-a",
+      "first_block": 12, "last_block": 35,
+      "offset": "0x1800000", "size": "0x3000000",
+      "read_only": false,
+      "content": "fallback FIT (kernel + initrd + DTB)"
+    },
+    {
+      "name": "boot-b",
+      "first_block": 36, "last_block": 59,
+      "offset": "0x4800000", "size": "0x3000000",
+      "read_only": false,
+      "content": "fallback FIT, previous known-good"
+    },
+    {
+      "name": "rootfs-raw",
+      "first_block": 60, "last_block": 4091,
+      "offset": "0x7800000", "size": "0x1f8000000",
+      "read_only": false,
+      "content": "mlcguard pool + UBI (see mlcguard)"
+    }
+  ],
+
+  "mlcguard": {
+    "_about": "mlcguard binds to partition <lower>, keeps its first <pool_blocks> blocks as backup pool and exposes the rest as MTD <name>; UBI attaches to <name>.",
+    "lower": "rootfs-raw",
+    "name": "rootfs",
+    "pool_blocks": 128,
+    "pool": {
+      "first_block": 60, "last_block": 187,
+      "offset": "0x7800000", "size": "0x10000000"
+    },
+    "ubi": {
+      "first_block": 188, "last_block": 4091,
+      "offset": "0x17800000", "size": "0x1e8000000",
+      "offset_in_lower": "0x10000000",
+      "volume": "rootfs"
+    }
+  },
+
+  "bbt": {
+    "_about": "nand-on-flash-bbt: main table + mirror in the last NAND_BBT_SCAN_MAXBLOCKS (4) blocks; covered by no partition.",
+    "first_block": 4092, "last_block": 4095,
+    "offset": "0x1ff800000", "size": "0x800000"
+  },
+
+  "uboot": {
+    "_about": "U-Boot cannot stack mlcguard, so it splits rootfs-raw into the pool and a partition that starts exactly at the UBI region. all_read_only must be true: U-Boot never writes NAND, whatever Linux may do, so every mtdparts entry is 'ro'.",
+    "all_read_only": true,
+    "mtdids_dev": "nand0",
+    "mtd_id": "sunxi-nand.0",
+    "pool_partition": "rootfs-pool"
+  }
+}
