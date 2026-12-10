@@ -1,6 +1,6 @@
-# ctnand/dt: NAND flash layout and device-tree overlay for the Cubietruck
+# ctnand-dt: NAND flash layout and device-tree overlay for the Cubietruck
 
-This directory makes the raw NAND of the Cubietruck (Allwinner A20, SK Hynix
+This repository makes the raw NAND of the Cubietruck (Allwinner A20, SK Hynix
 H27UCG8T2ATR-BC, 8 GiB MLC) usable with Debian 13's unmodified kernel (6.12,
 `armmp`) and its unmodified `sun7i-a20-cubietruck.dtb`. It holds two things:
 
@@ -18,6 +18,15 @@ read-only.
 Everything here runs on a build host. Nothing needs the board, root rights or
 a kernel module.
 
+```sh
+make fetch    # once: pinned test inputs into .cache/ (about 85 MB of downloads)
+make check    # every test; exit status 0 = all passed
+```
+
+ctnand-dt is one part of
+[cubietruck-nand](https://github.com/Vicy-DE/cubietruck-nand). The design
+documents cited below as `designs/…` are in that repository.
+
 | File | What |
 |---|---|
 | `layout.json` | **Source of truth**: geometry, ECC, partitions, mlcguard pool and UBI region, BBT, U-Boot names |
@@ -27,10 +36,11 @@ a kernel module.
 | `generated/ctnand-layout.sh` | Shell constants (`CTNAND_*`) for the installer and tools |
 | `generated/LAYOUT.md` | The layout as tables |
 | `ctnand.dtso` / `ctnand.dtbo` | The overlay, source and committed build |
-| `Makefile` | `make` regenerates and rebuilds, `make check` runs the tests |
+| `Makefile` | `make` regenerates and rebuilds, `make fetch` downloads the test inputs, `make check` runs the tests |
+| `fetch.sh` | Downloads the pinned third-party test inputs into `.cache/` and verifies them |
 | `check-overlay.sh` | All tests (below) |
 | `test/uboot-fdt-apply.c` | Applies the overlay with U-Boot's own libfdt, as `sysboot` does |
-| `requirements-dtschema.txt` | Pinned versions for the optional `dt-validate` step |
+| `requirements-dtschema.txt` | Pinned Python packages for the `dt-validate` step |
 
 ## Flash layout
 
@@ -75,7 +85,7 @@ Why it looks like this:
 
 **Decision: in the Linux overlay `spl` and `uboot` are writable, guarded by
 tooling.** Only one program is meant to write them, `ctnand-bootchain` (not
-part of this directory, not written yet). The partition nodes carry no
+part of this repository, not written yet). The partition nodes carry no
 `read-only` property.
 
 Why:
@@ -268,8 +278,8 @@ make check              # or ./check-overlay.sh [STOCK_DTB]
 ```
 
 Commit `layout.json`, `generated/` and `ctnand.dtbo` together; `make check`
-fails if any of them is stale. Needed on the host: `python3`, `make`, `gcc`
-and `device-tree-compiler` (`dtc`, `fdtoverlay`, `fdtget`, `fdtput`).
+fails if any of them is stale. Needed on the host for `make`: `python3`,
+`make` and `device-tree-compiler` (`dtc`). The tests need more (next section).
 
 In `layout.json` the block numbers are authoritative. Offsets and sizes are
 stated again in bytes, because bytes are what the device tree and U-Boot show,
@@ -294,14 +304,64 @@ message that names the field:
 Exit status of `gen-layout.py`: 0 ok, 1 `generated/` is stale (`--check`),
 2 layout rejected. Nothing is written for a rejected layout.
 
-## Tests: `make check`
+## Tests: `make fetch`, then `make check`
 
-`make check` runs `./check-overlay.sh [STOCK_DTB]`. The default `STOCK_DTB` is
-the `6.12.121+deb13-armmp` DTB that the QEMU rig downloaded
-(`ctnand/test/qemu/dl/…`); `make check STOCK_DTB=path` tests another one.
-Everything is written to `build/`. Each check prints `PASS`, `FAIL` or `SKIP`;
-the last line gives the totals, and the exit status is 0 only if nothing
-failed. `./check-overlay.sh -h` lists the environment variables.
+Needed on the host (Debian package names): `make`, `gcc`, `python3`,
+`python3-venv`, `python3-dev`, `device-tree-compiler` (`dtc`, `fdtoverlay`,
+`fdtget`, `fdtput`), `curl`, `git`, and `dpkg` or `binutils`.
+
+### `make fetch`
+
+The tests compare the overlay with third-party files that are not in this
+repository. `make fetch` (`./fetch.sh`) downloads them once into `.cache/`,
+which git ignores:
+
+| Input | Pinned to | Source | Download | Kept in `.cache/` |
+|---|---|---|---|---|
+| Debian's `sun7i-a20-cubietruck.dtb` | `linux-image-6.12.121+deb13-armmp` 6.12.121-1; sha256 of the package and of the DTB | deb.debian.org | 57 MB | 28 KB |
+| Kernel DT bindings | Linux v6.12; commit id and a sha256 over the tree | github.com/torvalds/linux, as a shallow, blob-less, sparse fetch | 18 MB | 28 MB |
+| U-Boot libfdt | v2023.01 and v2025.04; sha256 of each of the 13 files per version | source.denx.de | 0.5 MB | 0.5 MB |
+| dtschema venv | `requirements-dtschema.txt` (exact versions) | pypi.org | about 10 MB | 27 MB |
+
+If the git fetch of the bindings fails, `fetch.sh` falls back to the v6.12
+release tarball from cdn.kernel.org (148 MB, sha256-pinned) and unpacks only
+the bindings. source.denx.de redirects to the U-Boot project's GitLab.
+
+Every download is checked before it is used, and only the one DTB is unpacked
+from the Debian package. A second run verifies what is there and downloads
+only what is missing or wrong; `./fetch.sh dtb` (or `bindings`, `uboot`,
+`venv`) fetches one input alone. pylibfdt is built from source, which is why
+`gcc` and the Python headers are needed. `make distclean` removes `.cache/`.
+
+Debian removes a kernel package from its mirrors once a newer one replaces
+it. When `make fetch` can no longer find the pinned package, move the pin in
+`fetch.sh` to the current trixie kernel, or pass your own DTB to `make check`.
+
+### `make check`
+
+`make check` runs `./check-overlay.sh`, downloads nothing and writes only to
+`build/`. Each check prints `PASS` or `FAIL`; the last line gives the totals.
+Exit status: 0 all passed, 1 at least one failed, 2 could not run.
+
+Nothing is skipped. If an input is missing, the run stops before the first
+check with exit status 2, lists what is missing and says `run 'make fetch'`.
+To use your own copies instead of `.cache/`:
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `STOCK_DTB` | Debian DTB to test against (with `./check-overlay.sh`: the first argument) | `.cache/debian/sun7i-a20-cubietruck.dtb` |
+| `KSRC` | kernel tree; only `Documentation/devicetree/bindings` is read | `.cache/linux-6.12` |
+| `UBOOT_TREES` | U-Boot trees, separated by spaces; only `scripts/dtc/libfdt` and `Makefile` are read | `.cache/u-boot-2023.01 .cache/u-boot-2025.04` |
+| `DTSCHEMA_VENV` | Python venv with dtschema | `.cache/venv` |
+| `CTNAND_CACHE` | the cache directory, for `fetch.sh` too | `.cache` |
+
+For example, to test the DTB of a new Debian kernel before installing it:
+
+```sh
+make check STOCK_DTB=/usr/lib/linux-image-$KVER/sun7i-a20-cubietruck.dtb
+```
+
+What is checked:
 
 1. `gen-layout.py --check`: layout valid, `generated/` up to date. 42 broken
    layouts, one per rule above, must each be rejected with the expected
@@ -310,10 +370,9 @@ failed. `./check-overlay.sh -h` lists the environment variables.
    equals the committed `ctnand.dtbo`.
 3. Overlay structure: only `fragment@0`, `fragment@1`, `__local_fixups__`; each
    fragment has `target-path` and nothing else; both targets exist in the DTB.
-4. `fdtoverlay` applies it. A harness built against the libfdt of
-   `u-boot-2023.01` and of `uboot-mainline` (2025.04) applies it within
-   sysboot's 8 KiB, and the result is identical to `fdtoverlay`'s. The U-Boot
-   trees are only read.
+4. `fdtoverlay` applies it. A harness built against the libfdt of U-Boot
+   2023.01 and of U-Boot 2025.04 applies it within sysboot's 8 KiB, and the
+   result is identical to `fdtoverlay`'s. The U-Boot trees are only read.
 5. Every expected property, read with `fdtget` from the merged DTB: controller,
    pin groups (exact pins, function, no extra properties; pins shared with
    base groups only if their users are disabled), chip (exact property set),
@@ -327,7 +386,7 @@ failed. `./check-overlay.sh -h` lists the environment variables.
    partitions identical, pool + `rootfs` tile `rootfs-raw`, same total.
 8. No `slc-mode` anywhere; with exactly the intended additions undone, the
    merged DTB decompiles identically to the stock DTB.
-9. `dt-validate` against the 6.12 bindings (if the venv exists): the merged DTB
+9. `dt-validate` against the 6.12 bindings: the merged DTB
    adds no message to those of the stock DTB, and none mentions the NAND or
    pin nodes. The stock DTB has two pre-existing messages (`cpu@0/1
    clock-latency`).
@@ -336,15 +395,7 @@ failed. `./check-overlay.sh -h` lists the environment variables.
     the switch, and U-Boot's `mtdparts` unchanged by it with every entry `ro`.
 11. The layout tables in this README equal `generated/LAYOUT.md`.
 
-Optional `dt-validate` setup (local venv, pinned):
-
-```sh
-python3 -m venv .venv
-.venv/bin/pip install swig==4.3.1
-PATH=$PWD/.venv/bin:$PATH .venv/bin/pip install -r requirements-dtschema.txt
-```
-
-The first run builds `build/processed-schema.json` from the kernel tree (about
+The first run builds `build/processed-schema.json` from the bindings (about
 30 s); later runs take about 15 s.
 
 ## Open items
@@ -352,7 +403,7 @@ The first run builds `build/processed-schema.json` from the kernel tree (about
 1. **`ctnand-bootchain` does not exist yet.** The decision to leave `spl` and
    `uboot` writable relies on its safeguards (section "Boot-chain partitions").
    Until it exists nothing should write these two partitions from Linux.
-2. **`designs/03` §3.3 still has the old U-Boot `mtdparts`** (`8064m(rootfs)ro`
+2. **`designs/03-uboot-design.md` §3.3 still has the old U-Boot `mtdparts`** (`8064m(rootfs)ro`
    at block 60 and an `8m(bbt)ro` partition). Replace it with
    `generated/uboot-mtdparts.config`; the `bbt` partition is gone on purpose.
 3. **NWP (PC16)** is muxed to the NFC, as U-Boot and the BSP do. That the NFC
@@ -363,7 +414,7 @@ The first run builds `build/processed-schema.json` from the kernel tree (about
    host libfdt ≥ 1.7 keeps the existing one and U-Boot's libfdt overwrites it.
    Both are harmless while nothing else in the base references the NFC;
    `check-overlay.sh NEW.dtb` covers it.
-5. **`mtdids` name** `nand0=sunxi-nand.0` comes from `designs/03`; check it on
+5. **`mtdids` name** `nand0=sunxi-nand.0` comes from `designs/03-uboot-design.md`; check it on
    the board (`mtdparts` in U-Boot) once the U-Boot build exists.
 6. **Not run on hardware or in an emulator.** QEMU does not model the A20 NFC.
 7. **dt-validate uses dtschema 2026.12**, newer than the kernel; older
