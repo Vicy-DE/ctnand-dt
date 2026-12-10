@@ -5,32 +5,39 @@
 # against Debian's unmodified sun7i-a20-cubietruck.dtb.
 #
 # Runs entirely on the build host: no board, no root, no kernel module.
-# Writes only to build/. See usage() below, or run with -h.
+# Writes only to build/. The third-party inputs (Debian's DTB, kernel
+# bindings, U-Boot's libfdt, dtschema) come from .cache/, which fetch.sh
+# fills. See usage() below, or run with -h.
 
 # No -e on purpose: a failed check is counted and the run continues, so that
 # one run shows every problem.
 set -uo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-TOP=$(cd "$HERE/../.." && pwd)
-DEFAULT_STOCK=$TOP/ctnand/test/qemu/dl/linux-image-armmp/x/usr/lib/linux-image-6.12.121+deb13-armmp/sun7i-a20-cubietruck.dtb
+CACHE=${CTNAND_CACHE:-$HERE/.cache}
 
 usage() {
 	cat <<EOF
 usage: ${0##*/} [-h] [STOCK_DTB]
 
   STOCK_DTB      Debian's sun7i-a20-cubietruck.dtb to test against
-                 (default: the 6.12.121+deb13-armmp DTB fetched by the QEMU rig)
+                 (default: .cache/debian/sun7i-a20-cubietruck.dtb, the DTB of
+                 linux-image-6.12.121+deb13-armmp)
 
 environment:
-  KSRC           kernel tree whose bindings dt-validate uses
-                 (default: kernel/linux-6.12)
-  UBOOT_TREES    U-Boot source trees whose libfdt is used, separated by spaces
-                 (default: u-boot-2023.01 uboot-mainline)
-  DTSCHEMA_VENV  venv with dtschema; dt-validate is skipped without it
-                 (default: .venv)
+  KSRC           kernel tree whose Documentation/devicetree/bindings
+                 dt-validate uses (default: .cache/linux-6.12)
+  UBOOT_TREES    U-Boot source trees whose scripts/dtc/libfdt is used,
+                 separated by spaces
+                 (default: .cache/u-boot-2023.01 .cache/u-boot-2025.04)
+  DTSCHEMA_VENV  Python venv with dtschema (default: .cache/venv)
+  CTNAND_CACHE   the cache directory itself (default: .cache)
 
-Exit status: 0 every check passed, 1 at least one failed, 2 could not run.
+"make fetch" (./fetch.sh) downloads all defaults. Every input is required:
+nothing is skipped.
+
+Exit status: 0 every check passed, 1 at least one failed, 2 could not run
+(an input or a tool is missing).
 EOF
 }
 
@@ -40,13 +47,13 @@ case ${1:-} in
 esac
 [ $# -le 1 ] || { usage >&2; exit 2; }
 
-STOCK=${1:-$DEFAULT_STOCK}
-KSRC=${KSRC:-$TOP/kernel/linux-6.12}
-VENV=${DTSCHEMA_VENV:-$HERE/.venv}
+STOCK=${1:-$CACHE/debian/sun7i-a20-cubietruck.dtb}
+KSRC=${KSRC:-$CACHE/linux-6.12}
+VENV=${DTSCHEMA_VENV:-$CACHE/venv}
 if [ -n "${UBOOT_TREES:-}" ]; then
 	read -r -a uboot_trees <<<"$UBOOT_TREES"
 else
-	uboot_trees=("$TOP/u-boot-2023.01" "$TOP/uboot-mainline")
+	uboot_trees=("$CACHE/u-boot-2023.01" "$CACHE/u-boot-2025.04")
 fi
 OUT=$HERE/build
 GEN=(python3 -I "$HERE/gen-layout.py")
@@ -65,11 +72,10 @@ BOOTCHAIN_PARTS=""
 # ---------------------------------------------------------------------------
 # reporting
 
-passed=0 failed=0 skipped=0
+passed=0 failed=0
 ctx=""	# prefix for the checks of a non-default setting, e.g. "[spl/uboot rw] "
 pass() { printf 'PASS  %s%s\n' "$ctx" "$*"; passed=$((passed + 1)); }
 fail() { printf 'FAIL  %s%s\n' "$ctx" "$*"; failed=$((failed + 1)); }
-skip() { printf 'SKIP  %s%s\n' "$ctx" "$*"; skipped=$((skipped + 1)); }
 note() { printf '      %s\n' "$*"; }
 die()  { printf 'FATAL %s\n' "$*" >&2; exit 2; }
 section() { printf '\n== %s%s\n' "$ctx" "$*"; }
@@ -229,16 +235,8 @@ uboot_version() {
 build_harnesses() {
 	local tree lib id name bin c ok
 	section "U-Boot libfdt harness"
-	if ! command -v gcc >/dev/null; then
-		skip "gcc not found: the overlay is not tested with U-Boot's libfdt"
-		return
-	fi
 	for tree in "${uboot_trees[@]}"; do
 		lib=$tree/scripts/dtc/libfdt
-		if [ ! -r "$lib/fdt_overlay.c" ]; then
-			skip "U-Boot libfdt: $lib not found"
-			continue
-		fi
 		id=$(basename "$tree")
 		name="U-Boot $(uboot_version "$tree") libfdt ($id)"
 		bin=$OUT/uboot-fdt-apply-$id
@@ -482,8 +480,8 @@ print(" ".join(p["name"] for p in d["partitions"] if
 		"$(hex $((total + CTNAND_BBT_SIZE)))"
 	expect "UBI region = $CTNAND_MLCGUARD_LOWER + pool_blocks ($CTNAND_MLCGUARD_POOL_BLOCKS) blocks" \
 		"$(hex $((lower_off + CTNAND_MLCGUARD_POOL_BLOCKS * bs)))" "$(hex "$CTNAND_UBI_OFFSET")"
-	# Literal numbers on purpose: design 02b section 9 item 3 gives them to the
-	# bootloader, so a layout change that moves them must be a conscious one.
+	# Literal numbers on purpose: the bootloader design hard-codes where UBI
+	# starts, so a layout change that moves it must be a conscious one.
 	expect "UBI region = block 188 at 0x17800000" "188 17800000" \
 		"$((CTNAND_UBI_OFFSET / bs)) $(hex "$CTNAND_UBI_OFFSET")"
 	expect "UBI region ends with $CTNAND_MLCGUARD_LOWER; size 0x1e8000000 (3904 blocks)" \
@@ -546,13 +544,6 @@ print(" ".join(p["name"] for p in d["partitions"] if
 	# -----------------------------------------------------------------------
 	section "dt-validate against the kernel's bindings"
 
-	if [ ! -x "$VENV/bin/dt-validate" ]; then
-		skip "dtschema not installed in $VENV (see README.md)"
-		return
-	elif [ ! -d "$KSRC/Documentation/devicetree/bindings" ]; then
-		skip "no bindings in $KSRC"
-		return
-	fi
 	# The processed schema takes about 30 s to build; it is shared by all
 	# suites and rebuilt only when the kernel tree or the dtschema version changes.
 	local schema=$OUT/processed-schema.json stamp
@@ -687,13 +678,40 @@ check_readme() {
 
 # ---------------------------------------------------------------------------
 
-main() {
-	local tool
-	for tool in python3 dtc fdtoverlay fdtget fdtput; do
-		command -v "$tool" >/dev/null || die "$tool not found (Debian: python3, device-tree-compiler)"
+# preflight: every tool and every input must be there before the first check
+# runs. A missing input is not a failed check and not a skipped one: the run
+# stops with exit status 2 and says how to get it.
+preflight() {
+	local tool tree missing=()
+	for tool in python3 dtc fdtoverlay fdtget fdtput gcc; do
+		command -v "$tool" >/dev/null ||
+			die "$tool not found (Debian: python3, device-tree-compiler, gcc)"
 	done
-	[ -r "$STOCK" ] || die "stock DTB not found: $STOCK"
-	[ -r "$HERE/generated/ctnand-layout.sh" ] || die "generated/ is missing; run ./gen-layout.py"
+	[ -r "$HERE/generated/ctnand-layout.sh" ] || die "generated/ is missing; run 'make'"
+
+	[ -r "$STOCK" ] || missing+=("stock DTB: $STOCK")
+	[ -d "$KSRC/Documentation/devicetree/bindings" ] ||
+		missing+=("kernel bindings (KSRC): $KSRC/Documentation/devicetree/bindings")
+	[ ${#uboot_trees[@]} -gt 0 ] || missing+=("U-Boot trees (UBOOT_TREES): none given")
+	for tree in "${uboot_trees[@]}"; do
+		[ -r "$tree/scripts/dtc/libfdt/fdt_overlay.c" ] ||
+			missing+=("U-Boot libfdt (UBOOT_TREES): $tree/scripts/dtc/libfdt")
+	done
+	[ -x "$VENV/bin/dt-validate" ] && [ -x "$VENV/bin/dt-mk-schema" ] ||
+		missing+=("dtschema venv (DTSCHEMA_VENV): $VENV/bin/dt-validate")
+	if [ ${#missing[@]} -gt 0 ]; then
+		{
+			echo "FATAL missing test input:"
+			printf '        %s\n' "${missing[@]}"
+			echo "      run 'make fetch' to download the defaults into .cache/,"
+			echo "      or point the variables at your own copies (${0##*/} -h)"
+		} >&2
+		exit 2
+	fi
+}
+
+main() {
+	preflight
 	BOOTCHAIN_PARTS=$(python3 -I -c 'import json, sys
 with open(sys.argv[1]) as f:
     print(" ".join(json.load(f)["linux"]["boot_chain"]))' "$HERE/layout.json") &&
@@ -712,9 +730,9 @@ with open(sys.argv[1]) as f:
 
 	echo
 	if [ $failed -eq 0 ]; then
-		echo "ALL CHECKS PASSED ($passed passed, $skipped skipped)"
+		echo "ALL CHECKS PASSED ($passed passed, 0 failed, 0 skipped)"
 	else
-		echo "$failed CHECK(S) FAILED ($passed passed, $skipped skipped)"
+		echo "$failed CHECK(S) FAILED ($passed passed, 0 skipped)"
 		exit 1
 	fi
 }

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Pinned tools for the optional dt-validate step of check-overlay.sh (README.md).
+# Pinned tools for the dt-validate step of check-overlay.sh; fetch.sh installs them.
 # swig must be installed first: pylibfdt is built from source and needs it on PATH.
 # dtschema 2024.x/2025.x do not run on Python 3.14 (jsonschema 4.17 resolver bug,
 # then a crash on the 6.12 bindings); 2026.12 handles the 6.12 bindings cleanly.
