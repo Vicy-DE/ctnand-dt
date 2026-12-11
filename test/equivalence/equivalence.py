@@ -46,7 +46,7 @@ SKIP = "SKIP"       # outside the ranking: says nothing about equivalence
 # A provider is (kind, name, compatible): kind is "built-in", "module",
 # "out-of-tree" or "core".
 Provider = Tuple[str, str, str]
-Verdict = Tuple[str, str]       # (status, explanation)
+Finding = Tuple[str, str]       # (status, explanation)
 
 
 class InputError(Exception):
@@ -99,14 +99,14 @@ KNOWN_NODES = [
 ]
 
 
-def classify_prop(path: str, prop: str) -> Verdict:
+def classify_prop(path: str, prop: str) -> Finding:
     for pr, pp, st, why in KNOWN_PROPS:
         if re.search(pr, path) and re.search(pp, prop):
             return st, why
     return RISK, "unexplained difference"
 
 
-def classify_node(path: str) -> Optional[Verdict]:
+def classify_node(path: str) -> Optional[Finding]:
     for pr, st, why in KNOWN_NODES:
         if re.search(pr, path):
             return st, why
@@ -278,7 +278,7 @@ KCONFIG_SAME_NOTES = {
 }
 
 
-def kconfig_status(sym: str, group: str, p: str, n: str) -> Verdict:
+def kconfig_status(sym: str, group: str, p: str, n: str) -> Finding:
     p_on, n_on = p in ("y", "m"), n in ("y", "m")
     if p == n and sym in KCONFIG_SAME_NOTES:
         return KCONFIG_SAME_NOTES[sym]

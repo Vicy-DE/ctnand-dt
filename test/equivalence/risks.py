@@ -96,6 +96,8 @@ class Gate:
 
 def load(path: str) -> List[Accepted]:
     """Read accepted-risks.ini; RisksFileError says what is wrong with it."""
+    # No [DEFAULT] section (a name no file can contain): every entry has to
+    # spell out its own fields. No interpolation, "=" only, "#" comments only.
     cp = configparser.ConfigParser(interpolation=None, default_section="\0none",
                                    delimiters=("=",), comment_prefixes=("#",))
     try:
