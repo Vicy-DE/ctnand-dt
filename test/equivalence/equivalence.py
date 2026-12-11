@@ -120,6 +120,7 @@ CHIP_PINS = {0, 1, 2, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16}  # CE0/RB0 chip
 KCONFIG = [
     ("NAND / root storage", "nand", [
         "MTD", "MTD_NAND_CORE", "MTD_RAW_NAND", "MTD_NAND_SUNXI", "MTD_OF_PARTS",
+        "MTD_CMDLINE_PARTS",
         "MTD_PARTITIONED_MASTER", "MTD_UBI", "MTD_UBI_BLOCK", "UBIFS_FS",
         "UBIFS_FS_LZO", "UBIFS_FS_ZLIB", "UBIFS_FS_ZSTD", "CRYPTO_LZO",
         "CRYPTO_DEFLATE", "CRYPTO_ZSTD", "BLK_DEV_LOOP", "EXT4_FS", "OF_OVERLAY"]),
@@ -135,7 +136,7 @@ KCONFIG = [
     ("WiFi (mmc3 + AP6210/BCM43362)", "wifi", [
         "MMC", "MMC_SUNXI", "PWRSEQ_SIMPLE", "CFG80211", "RFKILL",
         "WLAN_VENDOR_BROADCOM", "BRCMUTIL", "BRCMFMAC", "BRCMFMAC_SDIO",
-        "FW_LOADER"]),
+        "FW_LOADER", "FW_LOADER_USER_HELPER", "FW_LOADER_USER_HELPER_FALLBACK"]),
     ("SD card (mmc0)", "sd", ["MMC_BLOCK"]),
     ("SATA", "sata", [
         "ATA", "SATA_HOST", "SATA_AHCI_PLATFORM", "AHCI_SUNXI", "SCSI",
@@ -160,8 +161,10 @@ KCONFIG = [
         "CPU_FREQ_DEFAULT_GOV_PERFORMANCE", "CPU_FREQ_GOV_ONDEMAND",
         "CPU_FREQ_GOV_SCHEDUTIL", "ARM_ALLWINNER_SUN50I_CPUFREQ_NVMEM"]),
     ("Thermal", "thermal", [
-        "THERMAL", "THERMAL_OF", "CPU_THERMAL", "THERMAL_GOV_STEP_WISE",
-        "TOUCHSCREEN_SUN4I", "SUN4I_GPADC"]),
+        "THERMAL", "THERMAL_OF", "CPU_THERMAL", "THERMAL_DEFAULT_GOV_STEP_WISE",
+        "THERMAL_DEFAULT_GOV_FAIR_SHARE", "THERMAL_GOV_STEP_WISE",
+        "THERMAL_GOV_FAIR_SHARE", "TOUCHSCREEN_SUN4I", "MFD_SUN4I_GPADC",
+        "SUN4I_GPADC"]),
     ("Bluetooth (in the DT, not among the proven peripherals)", "bt", [
         "BT", "BT_HCIUART", "BT_HCIUART_SERDEV", "BT_HCIUART_BCM",
         "SERIAL_DEV_BUS"]),
@@ -190,6 +193,23 @@ KCONFIG_NOTES = {
                     "udev loads both; the new kernel has only sun4i-ts, which "
                     "provides the thermal sensor the cpu-thermal zone uses"),
     "MTD_RAW_NAND": (INTENDED, "raw NAND core for mainline sunxi_nand"),
+    "MTD_CMDLINE_PARTS": (INTENDED, "no mtdparts= parser in the new kernel; the "
+                          "partitions come from the DT (ctnand.dtbo, ofpart)"),
+    "FW_LOADER_USER_HELPER": (DRIFT, "user-space fallback of request_firmware; "
+                              "the proven firmware was read directly from "
+                              "/lib/firmware, which the new kernel does too"),
+    "FW_LOADER_USER_HELPER_FALLBACK": (DRIFT, "see FW_LOADER_USER_HELPER"),
+    "THERMAL_DEFAULT_GOV_FAIR_SHARE": (DRIFT, "default governor of the cpu-thermal "
+                                       "zone: fair_share (proven) -> step_wise "
+                                       "(new); both throttle cpu0 through the "
+                                       "cooling map from the 75 C passive trip; "
+                                       "switchable in /sys/class/thermal/*/policy"),
+    "THERMAL_DEFAULT_GOV_STEP_WISE": (DRIFT, "see THERMAL_DEFAULT_GOV_FAIR_SHARE"),
+    "MFD_SUN4I_GPADC": (DRIFT, "see SUN4I_GPADC"),
+    "CPU_FREQ_GOV_ONDEMAND": (DRIFT, "the proven default governor; a module now, "
+                              "loaded when it is selected"),
+    "I2C_CHARDEV": (DRIFT, "/dev/i2c-N needs i2c-dev, which udev does not load: "
+                    "list it in /etc/modules-load.d if user space uses /dev/i2c-*"),
     "CPU_FREQ_DEFAULT_GOV_ONDEMAND": (DRIFT, "default governor; both kernels "
                                       "have ondemand and schedutil available"),
     "CPU_FREQ_DEFAULT_GOV_SCHEDUTIL": (DRIFT, "default governor; both kernels "
@@ -219,8 +239,23 @@ def tristate(cfg, sym):
     return v
 
 
+# Notes for options that are the same in both kernels but behave differently
+KCONFIG_SAME_NOTES = {
+    "REALTEK_PHY": (DRIFT, "the RTL8211E's driver. Proven: stmmac was built in "
+                    "and probed before the root file system, so the PHY was "
+                    "first bound to 'Generic PHY' (HANDOFF B.10). New: stmmac is "
+                    "a module loaded from the root file system, so udev can load "
+                    "realtek.ko from the PHY's mdio alias first. For phy-mode "
+                    "rgmii-id (both DTs) realtek.ko switches the RTL8211E's TX "
+                    "and RX delays on; the generic driver left them as strapped, "
+                    "and the proven link worked, so the straps select the same"),
+}
+
+
 def kconfig_status(sym, group, p, n):
     p_on, n_on = p in ("y", "m"), n in ("y", "m")
+    if p == n and sym in KCONFIG_SAME_NOTES:
+        return KCONFIG_SAME_NOTES[sym]
     if p == n or (not p_on and not n_on):
         return PASS, ""
     if group == "nand" and sym not in KCONFIG_NOTES:
