@@ -898,9 +898,13 @@ def initramfs_section(rep, P, N, KP, KN, results):
                     else "added by MODULES=most")
         else:
             st, note = INTENDED, "must be added"
-        rep.add("%s (%s)" % (m, why), st,
-                pk or ("out of tree" if m in ("mlcguard", "ctnand_rr") else "-"),
-                "%s; %s" % (kind or "missing", inc), note)
+        if m in ("mlcguard", "ctnand_rr"):
+            pcol = "- (not used)"
+        elif m in nand_stack and pk:
+            pcol = "%s (not on the proven root path: BSP sunxi_nand.ko -> loop -> ext4)" % pk
+        else:
+            pcol = pk or "-"
+        rep.add("%s (%s)" % (m, why), st, pcol, "%s; %s" % (kind or "missing", inc), note)
         results["initramfs"].append((m, st, kind, most, dep, why))
     # late stage: WiFi and ethernet come from the root file system
     late = []

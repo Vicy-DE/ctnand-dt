@@ -490,18 +490,18 @@ What the new kernel needs before the root filesystem is mounted. The root is UBI
 | DT supplier /soc/interrupt-controller@1c81000 |  | built-in | PASS | supplier of the NAND controller (clocks, dmas, pinctrl, interrupts), built into the new kernel |
 | DT supplier /clocks/clk-24M |  | built-in | PASS | supplier of the NAND controller (clocks, dmas, pinctrl, interrupts), built into the new kernel |
 | DT supplier /clocks/clk-32k |  | built-in | PASS | supplier of the NAND controller (clocks, dmas, pinctrl, interrupts), built into the new kernel |
-| sunxi_nand (driver of /soc/nand-controller@1c03000 (module sunxi_nand)) | module | module; most: no, dep: no | INTENDED | NAND stack; not added by default, the image must add it |
-| ofpart (partition parser; mtdpart.c request_module("fixed-partitions")) | built-in | module; most: no, dep: no | INTENDED | NAND stack; not added by default, the image must add it |
-| ubi (loaded by initramfs-tools as 'modprobe ubi mtd=$UBIMTD' (kernel command line ubi.mtd=rootfs)) | built-in | module; most: no, dep: yes | INTENDED | NAND stack; not added by default, the image must add it |
-| ubifs (root file system) | built-in | module; most: no, dep: yes | INTENDED | NAND stack; not added by default, the image must add it |
-| crc16 (dependency of ubifs) | built-in | module; most: no, dep: yes | PASS | copied together with ubifs (modules.dep) |
+| sunxi_nand (driver of /soc/nand-controller@1c03000 (module sunxi_nand)) | module (not on the proven root path: BSP sunxi_nand.ko -&gt; loop -&gt; ext4) | module; most: no, dep: no | INTENDED | NAND stack; not added by default, the image must add it |
+| ofpart (partition parser; mtdpart.c request_module("fixed-partitions")) | built-in (not on the proven root path: BSP sunxi_nand.ko -&gt; loop -&gt; ext4) | module; most: no, dep: no | INTENDED | NAND stack; not added by default, the image must add it |
+| ubi (loaded by initramfs-tools as 'modprobe ubi mtd=$UBIMTD' (kernel command line ubi.mtd=rootfs)) | built-in (not on the proven root path: BSP sunxi_nand.ko -&gt; loop -&gt; ext4) | module; most: no, dep: yes | INTENDED | NAND stack; not added by default, the image must add it |
+| ubifs (root file system) | built-in (not on the proven root path: BSP sunxi_nand.ko -&gt; loop -&gt; ext4) | module; most: no, dep: yes | INTENDED | NAND stack; not added by default, the image must add it |
+| crc16 (dependency of ubifs) | built-in (not on the proven root path: BSP sunxi_nand.ko -&gt; loop -&gt; ext4) | module; most: no, dep: yes | PASS | copied together with ubifs (modules.dep) |
 | lzo (crypto 'lzo' for UBIFS (UBIFS_FS_LZO=y): ubifs.ko refuses to load if crypto_alloc_comp("lzo") fails) | built-in | built-in; most: yes, dep: yes | PASS | built in |
 | deflate (crypto 'deflate' for UBIFS (UBIFS_FS_ZLIB=y): ubifs.ko refuses to load if crypto_alloc_comp("deflate") fails) | built-in | module; most: yes, dep: yes | PASS | added by initramfs-tools in both modes |
 | zlib_deflate (dependency of deflate) | built-in | module; most: yes, dep: yes | PASS | copied together with deflate (modules.dep) |
 | zstd (crypto 'zstd' for UBIFS (UBIFS_FS_ZSTD=y): ubifs.ko refuses to load if crypto_alloc_comp("zstd") fails) | built-in | module; most: no, dep: no | **REGRESSION-RISK** | NOT added by initramfs-tools: its ubifs hidden dependencies are deflate, zlib, lzo only. Without zstd.ko in the initramfs 'modprobe ubifs' fails ('UBIFS error: cannot initialize compressor zstd') and the root is not mounted. Add it explicitly |
 | sunxi_wdt (restart handler: without it 'reboot' (or panic=N) from the initramfs hangs the board) | built-in | module; most: yes, dep: no | DRIFT | proven: built in. New: added by MODULES=most, NOT by MODULES=dep; keep most or list it |
-| mlcguard (out of tree (cubietruck-nand/mlcguard): binds rootfs-raw, provides MTD 'rootfs' for UBI; load with its parameters before ubi) | out of tree | out of tree; most: no, dep: no | INTENDED | NAND stack; not added by default, the image must add it |
-| ctnand_rr (out of tree (ctnand-readretry): read-retry for the MLC chip) | out of tree | out of tree; most: no, dep: no | INTENDED | NAND stack; not added by default, the image must add it |
+| mlcguard (out of tree (cubietruck-nand/mlcguard): binds rootfs-raw, provides MTD 'rootfs' for UBI; load with its parameters before ubi) | - (not used) | out of tree; most: no, dep: no | INTENDED | NAND stack; not added by default, the image must add it |
+| ctnand_rr (out of tree (ctnand-readretry): read-retry for the MLC chip) | - (not used) | out of tree; most: no, dep: no | INTENDED | NAND stack; not added by default, the image must add it |
 | late stage: WiFi + ethernet modules |  | sunxi_mmc, brcmfmac, dwmac_sunxi, realtek, brcmutil, cfg80211, usbcore, stmmac_platform, stmmac, libphy, rfkill, of_mdio, phylink, pcs_xpcs, fwnode_mdio, fixed_phy, mdio_devres | PASS | not needed in the initramfs; udev loads them from the root file system by their of:/sdio:/mdio: aliases (pwrseq_simple is built in) |
 
 ## 6. WiFi firmware (BCM43362 on the AP6210)
