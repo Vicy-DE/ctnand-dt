@@ -20,8 +20,9 @@
 #   firmware         firmware-brcm80211 20250410-2 (deb.debian.org,
 #                    non-free-firmware): the BCM43362 files Debian installs
 #   proven-rootfs    the rootfs image the boards ran (PROVEN_ROOTFS, ext4):
-#                    the BCM43362 files the proven system loaded, read with
-#                    debugfs; without it the test uses their recorded sha256
+#                    the BCM43362 files the proven system loaded and the
+#                    6.18.38 DTB it booted, read with debugfs; without it the
+#                    test uses their recorded sha256
 #
 # Every file is verified by sha256 before it is used: Armbian's pool can
 # change a file under the same name, and a mirror may answer with an HTML page.
@@ -262,10 +263,11 @@ fetch_firmware() {
 }
 
 fetch_proven_rootfs() {
-	local out=$CACHE/firmware-proven img=${PROVEN_ROOTFS:-} f
-	say "proven-rootfs: BCM43362 files of the proven rootfs"
+	local out=$CACHE/firmware-proven img=${PROVEN_ROOTFS:-} f key="$ROOTFS_SHA256 2"
+	local dtb=/boot/dtb-$ARM38_KVER/sun7i-a20-cubietruck.dtb
+	say "proven-rootfs: BCM43362 files and the $ARM38_KVER DTB of the proven rootfs"
 	[ -n "$img" ] || die "set PROVEN_ROOTFS to the proven rootfs image"
-	if is_done firmware-proven "$ROOTFS_SHA256"; then say "  up to date"; return; fi
+	if is_done firmware-proven "$key"; then say "  up to date"; return; fi
 	need debugfs
 	has_sha256 "$img" "$ROOTFS_SHA256" || die "$img: not the proven rootfs (sha256 $ROOTFS_SHA256)"
 	rm -rf "$out"
@@ -277,7 +279,11 @@ fetch_proven_rootfs() {
 	done
 	debugfs -R "ls -p /usr/lib/firmware/brcm" "$img" 2>/dev/null |
 		awk -F/ 'NF > 5 && $6 ~ /^brcmfmac43362/ {print $6}' | LC_ALL=C sort >"$out/brcm-43362-listing.txt"
-	mark_done firmware-proven "$ROOTFS_SHA256"
+	# the DTB linux-dtb-current-sunxi 26.8.0-trunk.5 installed, which
+	# ctnand-write-boot merged with the BSP overlay for the 6.18.38 boots
+	debugfs -R "dump $dtb $out/sun7i-a20-cubietruck-$ARM38_KVER.dtb" "$img" >/dev/null 2>&1
+	[ -s "$out/sun7i-a20-cubietruck-$ARM38_KVER.dtb" ] || die "$img: no $dtb"
+	mark_done firmware-proven "$key"
 	say "  $out"
 }
 

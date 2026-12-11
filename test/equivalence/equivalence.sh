@@ -81,6 +81,9 @@ else
 fi
 fwp=()
 [ -e "$CACHE/firmware-proven/brcm-43362-listing.txt" ] && fwp=(--fw-proven "$CACHE/firmware-proven")
+dtb38=()
+f38=$CACHE/firmware-proven/sun7i-a20-cubietruck-6.18.38-current-sunxi.dtb
+[ -e "$f38" ] && dtb38=(--armbian-dtb-6-18-38 "$f38" --armbian-dtb "$CACHE/armbian-6.18.35/sun7i-a20-cubietruck.dtb")
 
 rel() { printf '%s' "${1#"$REPO"/}"; }
 inputs="proven DTB  $(sha256_of "$OUT/proven.dtb")  $proven_how
@@ -95,6 +98,6 @@ firmware    new: firmware-brcm80211 20250410-2; proven: $(if [ ${#fwp[@]} -gt 0 
 python3 -I "$HERE/equivalence.py" \
 	--proven-dtb "$OUT/proven.dtb" --new-dtb "$OUT/new.dtb" \
 	--proven-kernel "$pk" "${alt[@]}" --new-kernel "$CACHE/debian" \
-	--fw-new "$CACHE/firmware-debian" "${fwp[@]}" \
+	--fw-new "$CACHE/firmware-debian" "${fwp[@]}" "${dtb38[@]}" \
 	--inputs "$inputs" --fetch-sh "$REPO/fetch.sh" \
 	--fetch-inputs-sh "$HERE/fetch-inputs.sh" --out "$OUT"

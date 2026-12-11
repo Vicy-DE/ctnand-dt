@@ -9,7 +9,7 @@ described and supported, and that the NAND differences are the intended ones.
 
 | | PROVEN | NEW |
 |---|---|---|
-| DTB | Armbian 26.5.1 `sun7i-a20-cubietruck.dtb` (6.18.35) + BSP NAND overlay = `chain-ct4/sun7i-a20-cubietruck-618-bsp.dtb`, sha256 `c74ab8da…`, rebuilt byte for byte from `proven/nand-bsp.dtso` | Debian `sun7i-a20-cubietruck.dtb` of `linux-image-6.12.121+deb13-armmp` + `ctnand.dtbo` (fdtoverlay) |
+| DTB | Armbian 26.5.1 `sun7i-a20-cubietruck.dtb` (6.18.35) + BSP NAND overlay = `chain-ct4/sun7i-a20-cubietruck-618-bsp.dtb`, sha256 `c74ab8da…`, rebuilt byte for byte from `proven/nand-bsp.dtso`. The 6.18.38 DTB on the proven rootfs is byte-identical to the 26.5.1 one, so this is also what the 6.18.38 boots used | Debian `sun7i-a20-cubietruck.dtb` of `linux-image-6.12.121+deb13-armmp` + `ctnand.dtbo` (fdtoverlay) |
 | Kernel | Armbian `current-sunxi` 6.18.38 (26.8.0-trunk.5); 6.18.35 differs only in `AC300_PHY` | Debian armmp 6.12.121+deb13 |
 | NAND stack | BSP `sunxi_nand.ko` → `/dev/nand` → loop → ext4 | mainline `sunxi_nand` → MTD → `mlcguard` → UBI → UBIFS |
 | WiFi firmware | `armbian-firmware` 26.8.0-trunk.121 (read from `rootfs-v2.1.img`) | `firmware-brcm80211` 20250410-2 |
@@ -25,7 +25,7 @@ README has the conclusions.
 
 ## Result
 
-**316 PASS, 29 INTENDED, 82 DRIFT, 3 REGRESSION-RISK** (inputs as in
+**317 PASS, 29 INTENDED, 82 DRIFT, 3 REGRESSION-RISK** (inputs as in
 `REPORT.md`: proven kernel 6.18.38, proven firmware read from the rootfs
 image). With only the downloadable inputs (6.18.35, recorded firmware hashes)
 the classification is the same.
@@ -74,7 +74,7 @@ it is not what was proven. An overlay cannot delete properties, so
 
 - **Keep it and test it:** cold-boot the board ten times; each time
   `dmesg | grep -E 'brcmf|err=-110'` must show no timeout and `wlan0` must
-  associate; `grep host-wake /proc/interrupts` shows the OOB IRQ counting.
+  associate; `grep brcmf_oob_intr /proc/interrupts` shows the OOB IRQ counting.
 - **Reproduce the proven state:** boot a pre-merged DTB with the three
   properties removed
   (`fdtput -d merged.dtb /soc/mmc@1c12000/wifi@1 interrupts interrupt-parent interrupt-names`),
@@ -110,7 +110,8 @@ Fallback without touching Debian's files: install the proven binary as
 
 ## Device tree conclusions
 
-- **Identical apart from NAND and four Armbian DT patches.** 177 enabled
+- **Identical apart from NAND, three Armbian DT patches and one disabled
+  node.** 177 enabled
   nodes in the new DT; every one that exists in both is property-identical
   (phandles compared by target path) except:
   - NAND controller (INTENDED): compatible `allwinner,sun7i-a20-nand-bsp` →
@@ -180,8 +181,9 @@ What Armbian had and Debian lacks, and whether the proven system relied on it:
   it is loaded hangs the board.
 - **`OF_OVERLAY`**: not relied on; the proven overlay was merged offline
   with fdtoverlay too.
-- **`SUN4I_GPADC`/`MFD_SUN4I_GPADC`**: a second driver for the rtp node;
-  `sun4i-ts` provides the thermal sensor in both.
+- **`SUN4I_GPADC`/`MFD_SUN4I_GPADC`**: in the proven kernel this driver and
+  `sun4i-ts` both match the rtp node (udev loads both); in the new one
+  `sun4i-ts` alone drives it and provides the cpu-thermal sensor.
 - **`ARM_ALLWINNER_SUN50I_CPUFREQ_NVMEM`**: H6 only.
 - **`FW_LOADER_USER_HELPER(_FALLBACK)`**: not relied on; the firmware was
   read from `/lib/firmware` directly.
@@ -272,10 +274,11 @@ packages. Nothing from a package is executed. `make distclean` removes it.
 | `linux-image-current-sunxi_26.5.1_armhf__6.18.35-…deb` | sha256 `32950d32…` | apt.armbian.com | `ARMBIAN_IMAGE_DEB` |
 | `linux-image-current-sunxi_26.8.0-trunk.5_armhf__6.18.38-…deb` | sha256 `37aac91d…` | no longer served (checked 2026-12-11) | `ARMBIAN_6_18_38_IMAGE_DEB` (optional) |
 | `firmware-brcm80211_20250410-2_all.deb` | sha256 `266cc703…` | deb.debian.org | `FIRMWARE_DEB` |
-| proven rootfs `cubietruck-nand-rootfs-v2.1.img` | sha256 `01aade4b…` | deliverables/image-v2.1 | `PROVEN_ROOTFS` (optional; read with debugfs, read-only) |
+| proven rootfs `cubietruck-nand-rootfs-v2.1.img` | sha256 `01aade4b…` | deliverables/image-v2.1 | `PROVEN_ROOTFS` (optional; BCM43362 files and `/boot/dtb-6.18.38-current-sunxi/sun7i-a20-cubietruck.dtb`, read with debugfs, read-only) |
 
-Without the two optional inputs the proven kernel is 6.18.35 and the proven
-firmware is checked against its recorded sha256; the result is the same.
+Without the two optional inputs the proven kernel is 6.18.35, the proven
+firmware is checked against its recorded sha256, and the 6.18.38 DTB check is
+left out; the classification is the same.
 Example with the local copies of the project:
 
 ```sh
