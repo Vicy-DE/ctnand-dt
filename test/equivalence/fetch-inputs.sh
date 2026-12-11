@@ -114,22 +114,38 @@ sha256_of() { sha256sum "$1" | cut -d' ' -f1; }
 has_sha256() { [ -f "$1" ] && [ "$(sha256_of "$1")" = "$2" ]; }
 size_of() { du -sh "$1" | cut -f1; }
 
-# download FILE SHA256 URL...: first URL whose content has the pinned sha256
+# download FILE SHA256 URL...: first URL whose content has the pinned sha256.
+# A connection that breaks off is resumed, up to five times per URL (the
+# packages are 40-60 MB, and a mirror may drop the stream); a file that is
+# complete but wrong after a resume is fetched once more from the start.
 download() {
-	local file=$1 sha=$2 url
+	local file=$1 sha=$2 url try resumed
 	shift 2
 	mkdir -p "$(dirname "$file")"
 	for url in "$@"; do
 		say "  GET $url"
 		rm -f "$file.part"
-		if curl --fail --location --silent --show-error --proto '=https' \
-			--retry 3 --connect-timeout 30 --output "$file.part" "$url"; then
-			if has_sha256 "$file.part" "$sha"; then
-				mv "$file.part" "$file"
-				return 0
+		resumed=0
+		for try in 1 2 3 4 5 6; do
+			if curl --fail --location --silent --show-error --proto '=https' \
+				--retry 3 --connect-timeout 30 --continue-at - \
+				--output "$file.part" "$url"; then
+				if has_sha256 "$file.part" "$sha"; then
+					mv "$file.part" "$file"
+					return 0
+				fi
+				say "  sha256 mismatch (got $(sha256_of "$file.part"), $(stat -c %s "$file.part") bytes)"
+				rm -f "$file.part"
+				[ "$resumed" = 1 ] || break
+				resumed=0
+				say "  the download had been resumed; once more from the start"
+			elif [ -s "$file.part" ] && [ "$try" -lt 6 ]; then
+				say "  interrupted after $(stat -c %s "$file.part") bytes; resuming"
+				resumed=1
+			else
+				break
 			fi
-			say "  sha256 mismatch (got $(sha256_of "$file.part"), $(stat -c %s "$file.part") bytes)"
-		fi
+		done
 		rm -f "$file.part"
 	done
 	return 1
