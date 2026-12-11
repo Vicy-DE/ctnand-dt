@@ -187,9 +187,13 @@ PHANDLE_ARGS = {
     "iommus": "#iommu-cells",
     "nvmem-cells": None,
     "cooling-device": "#cooling-cells",
-    "allwinner,sram": None,
     "operating-points-v2": None,
     "interconnects": "#interconnect-cells",
+}
+# Properties of <phandle args...> whose provider has no #cells property: the
+# number of args is fixed by the binding.
+FIXED_ARGS = {
+    "allwinner,sram": 1,        # <&sram-section mux-value>
 }
 # Properties that are a single phandle or a plain list of phandles.
 PHANDLE_LIST = {
@@ -198,7 +202,7 @@ PHANDLE_LIST = {
     "sram", "trip", "wakeup-parent", "msi-parent", "nvmem", "memory-region",
     "allwinner,tcon-channel", "extcon", "cooling-device-node",
     "sound-dai-node", "audio-routing-node", "next-level-cache",
-    "local-timer", "hdmi-phy", "cpus", "mux-controls",
+    "local-timer", "hdmi-phy", "cpus", "mux-controls", "extcon",
 }
 STRING_PROPS = {
     "compatible", "status", "clock-names", "reset-names", "dma-names",
@@ -214,7 +218,7 @@ STRING_PROPS = {
 
 
 def is_phandle_prop(name):
-    return (name in PHANDLE_ARGS or name in PHANDLE_LIST
+    return (name in PHANDLE_ARGS or name in PHANDLE_LIST or name in FIXED_ARGS
             or name.endswith("-supply") or name.endswith("-gpios")
             or name in ("gpios", "gpio") or name.startswith("pinctrl-")
             and name != "pinctrl-names")
@@ -268,6 +272,16 @@ def render_phandles(fdt, name, c):
     cells_prop = PHANDLE_ARGS.get(name)
     out = []
     i = 0
+    if name in FIXED_ARGS:
+        n = FIXED_ARGS[name]
+        while i < len(c):
+            tgt = fdt.node_of(c[i])
+            if tgt is None:
+                return None
+            args = c[i + 1:i + 1 + n]
+            out.append("<&%s%s>" % (tgt.path, "".join(" %#x" % a for a in args)))
+            i += 1 + n
+        return " ".join(out)
     if name in PHANDLE_ARGS or name.endswith("-gpios") or name in ("gpios", "gpio"):
         if name.endswith("-gpios") or name in ("gpios", "gpio"):
             cells_prop = "#gpio-cells"
@@ -285,11 +299,56 @@ def render_phandles(fdt, name, c):
             i += 1 + n
         return " ".join(out)
     for ph in c:
+        if ph == 0:             # e.g. extcon = <&usbphy 0>: index, not a phandle
+            out.append("0")
+            continue
         tgt = fdt.node_of(ph)
         if tgt is None:
             return None
         out.append("&" + tgt.path)
     return " ".join("<%s>" % x for x in out)
+
+
+def references(fdt, node):
+    """(property, target node) for every phandle in the phandle-valued
+    properties of node, in property order."""
+    out = []
+    for name, raw in node.props.items():
+        if name in ("phandle", "linux,phandle") or not is_phandle_prop(name):
+            continue
+        c = fdt.cells(raw)
+        if not c:
+            continue
+        if name in FIXED_ARGS or name in PHANDLE_ARGS or name.endswith("-gpios") \
+                or name in ("gpios", "gpio"):
+            if name in FIXED_ARGS:
+                fixed, cells_prop = FIXED_ARGS[name], None
+            else:
+                fixed = None
+                cells_prop = ("#gpio-cells" if name.endswith("-gpios") or name in ("gpios", "gpio")
+                              else PHANDLE_ARGS[name])
+            i = 0
+            while i < len(c):
+                if c[i] == 0:
+                    i += 1
+                    continue
+                tgt = fdt.node_of(c[i])
+                if tgt is None:
+                    break
+                out.append((name, tgt))
+                n = fixed if fixed is not None else (fdt.u32_prop(tgt, cells_prop, 0) if cells_prop else 0)
+                i += 1 + n
+        else:
+            for ph in c:
+                tgt = fdt.node_of(ph) if ph else None
+                if tgt is not None:
+                    out.append((name, tgt))
+    # interrupts: the (inherited) interrupt parent is a supplier too
+    if "interrupts" in node.props:
+        ip = fdt.interrupt_parent(node)
+        if ip is not None and ("interrupt-parent", ip) not in out:
+            out.append(("interrupt-parent", ip))
+    return out
 
 
 def rendered_props(fdt, node):

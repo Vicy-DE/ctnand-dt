@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * PROVEN BASELINE, do not edit: the BSP NAND overlay that the Cubietruck
+ * boards booted Armbian 6.18 with. Apart from this comment a copy of
+ * dts/sun7i-a20-cubietruck-nand-bsp.dtso in sunxi-nand-bsp-port
+ * (github.com/Vicy-DE/sunxi-nand-bsp-port, commit 3d16067). equivalence.sh
+ * builds it with "dtc -@" and checks the result byte for byte against the
+ * overlay and the merged DTB that were on the boards (sha256 pins there).
+ */
+/*
+ * Device-tree overlay: bind the ported BSP NAND driver (sunxi_nand.ko) to the
+ * Cubietruck's NAND controller instead of mainline's sunxi_nand.
+ *
+ * The A20 .dtsi already gives nfc@1c03000 its reg, interrupts,
+ * clocks = <&ccu CLK_AHB_NAND>,<&ccu CLK_NAND> (clock-names "ahb","mod"),
+ * dmas = <&dma SUN4I_DMA_DEDICATED 3> (dma-names "rxtx"). We only change the
+ * compatible (so OUR driver matches, not mainline), add the NAND pinmux, and
+ * enable the node.
+ *
+ * Build:  dtc -@ -I dts -O dtb -o sun7i-a20-cubietruck-nand-bsp.dtbo sun7i-a20-cubietruck-nand-bsp.dtso
+ * Apply:  put in /boot/overlay-user/ and reference from armbianEnv.txt (user_overlays=),
+ *         or merge these nodes straight into the board DTS.
+ */
+/dts-v1/;
+/plugin/;
+
+&pio {
+	nand_pins_bsp: nand-pins-bsp {
+		pins = "PC0", "PC1", "PC2", "PC5",
+		       "PC8", "PC9", "PC10", "PC11",
+		       "PC12", "PC13", "PC14", "PC15", "PC16";
+		function = "nand0";
+	};
+	nand_cs0_bsp: nand-cs0-bsp { pins = "PC4"; function = "nand0"; };
+	nand_rb0_bsp: nand-rb0-bsp { pins = "PC6"; function = "nand0"; };
+};
+
+&nfc {
+	compatible = "allwinner,sun7i-a20-nand-bsp";	/* matches sunxi_nand.ko */
+	pinctrl-names = "default";
+	pinctrl-0 = <&nand_pins_bsp &nand_cs0_bsp &nand_rb0_bsp>;
+	status = "okay";
+};
