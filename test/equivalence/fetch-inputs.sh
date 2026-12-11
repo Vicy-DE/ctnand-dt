@@ -4,9 +4,9 @@
 # fetch-inputs.sh - download the pinned inputs of the equivalence test into
 # .cache/ (next to this script) and reduce them to what the test reads.
 #
-# usage: fetch-inputs.sh [debian] [armbian] [armbian-6.18.38] [firmware] [proven-rootfs]
-#        (default: debian armbian firmware, plus armbian-6.18.38 and
-#        proven-rootfs when their local copies are given, see below)
+# usage: fetch-inputs.sh [-h|--help] [INPUT...]
+#        (default: all five inputs; the two optional ones are skipped, with
+#        the reason, when their local copy is not given)
 #
 #   debian           linux-image-6.12.121+deb13-armmp (deb.debian.org): the
 #                    stock DTB, the kernel config, an index of its modules and
@@ -14,15 +14,23 @@
 #   armbian          linux-dtb-current-sunxi and linux-image-current-sunxi
 #                    26.5.1 = 6.18.35 (apt.armbian.com): the Armbian DTB under
 #                    the proven BSP overlay, config and index as above
-#   armbian-6.18.38  linux-image-current-sunxi 26.8.0-trunk.5 = 6.18.38, the
-#                    kernel the boards ran last; Armbian no longer serves it,
-#                    so it is taken from a local copy (ARMBIAN_6_18_38_IMAGE_DEB)
+#   armbian-6.18.38  optional: linux-image-current-sunxi 26.8.0-trunk.5 =
+#                    6.18.38, the kernel the boards ran last. Armbian no
+#                    longer serves it, so it comes from a local copy
+#                    (ARMBIAN_6_18_38_IMAGE_DEB); without it the test compares
+#                    against 6.18.35, whose config differs in AC300_PHY only
 #   firmware         firmware-brcm80211 20250410-2 (deb.debian.org,
 #                    non-free-firmware): the BCM43362 files Debian installs
-#   proven-rootfs    the rootfs image the boards ran (PROVEN_ROOTFS, ext4):
-#                    the BCM43362 files the proven system loaded and the
-#                    6.18.38 DTB it booted, read with debugfs; without it the
-#                    test uses their recorded sha256
+#   proven-rootfs    optional: the rootfs image the boards ran
+#                    (PROVEN_ROOTFS, ext4, not published): the BCM43362 files
+#                    the proven system loaded and the 6.18.38 DTB it booted,
+#                    read with debugfs; without it the test uses their
+#                    recorded sha256
+#
+# An optional input that is named on the command line must succeed; left to
+# the default it is skipped ("SKIP: reason") and the test reports what
+# needed it as SKIP. Exit status: 0 done, 1 an input could not be fetched or
+# verified, 2 usage.
 #
 # Every file is verified by sha256 before it is used: Armbian's pool can
 # change a file under the same name, and a mirror may answer with an HTML page.
@@ -93,6 +101,7 @@ ROOTFS_SHA256=01aade4b2e76b7d9b9346742aa3ce38b83704b3206f8f609411aa18586b4f50c
 
 # --- helpers ----------------------------------------------------------------
 
+usage() { sed -n '3,/^$/s/^# \{0,1\}//p' "$0"; }
 say() { printf '%s\n' "$*"; }
 die() { printf 'fetch-inputs.sh: %s\n' "$*" >&2; exit 1; }
 need() {
@@ -191,9 +200,21 @@ kernel_inputs() {
 	rm -rf "$tmp"
 }
 
-# done_stamp NAME KEY: an input is complete when its stamp holds KEY
+# is_done NAME KEY, mark_done NAME KEY: an input is complete when its stamp
+# holds KEY
 is_done() { [ "$(cat "$CACHE/$1/.done" 2>/dev/null)" = "$2" ]; }
 mark_done() { echo "$2" >"$CACHE/$1/.done"; }
+
+# skip_optional NAME REASON: leave out an optional input. A copy in the cache
+# that is no longer complete (made by another modindex.py) goes, so that the
+# test never reads an index its code does not match.
+skip_optional() {
+	if [ -e "$CACHE/$1" ]; then
+		rm -rf "${CACHE:?}/$1"
+		say "  removed the outdated $CACHE/$1"
+	fi
+	say "  SKIP: $2"
+}
 
 # --- inputs -----------------------------------------------------------------
 
@@ -235,6 +256,10 @@ fetch_armbian_6_18_38() {
 	local key="$ARM38_IMAGE_DEB_SHA256 $(sha256_of "$HERE/modindex.py")"
 	say "armbian-6.18.38: linux-image-current-sunxi 26.8.0-trunk.5 ($ARM38_KVER)"
 	if is_done armbian-6.18.38 "$key"; then say "  up to date"; return; fi
+	if [ "$EXPLICIT" = 0 ] && [ -z "${ARMBIAN_6_18_38_IMAGE_DEB:-}" ]; then
+		skip_optional armbian-6.18.38 "Armbian no longer serves this package and no local copy is given (ARMBIAN_6_18_38_IMAGE_DEB); the test compares against $ARM_KVER"
+		return
+	fi
 	need tar
 	obtain "$CACHE/dl/$ARM38_IMAGE_FILE" "$ARM38_IMAGE_DEB_SHA256" "${ARMBIAN_6_18_38_IMAGE_DEB:-}" \
 		"$ARM_URL/linux-6.18.38/$ARM38_IMAGE_FILE" ||
@@ -266,8 +291,13 @@ fetch_proven_rootfs() {
 	local out=$CACHE/firmware-proven img=${PROVEN_ROOTFS:-} f key="$ROOTFS_SHA256 2"
 	local dtb=/boot/dtb-$ARM38_KVER/sun7i-a20-cubietruck.dtb
 	say "proven-rootfs: BCM43362 files and the $ARM38_KVER DTB of the proven rootfs"
-	[ -n "$img" ] || die "set PROVEN_ROOTFS to the proven rootfs image"
 	if is_done firmware-proven "$key"; then say "  up to date"; return; fi
+	if [ -z "$img" ]; then
+		[ "$EXPLICIT" = 0 ] || die "set PROVEN_ROOTFS to the proven rootfs image"
+		skip_optional firmware-proven "the proven rootfs image is not published and no local copy is given (PROVEN_ROOTFS); the test uses the recorded sha256 of its files"
+		return
+	fi
+	[ -f "$img" ] || die "$img: no such file (PROVEN_ROOTFS)"
 	need debugfs
 	has_sha256 "$img" "$ROOTFS_SHA256" || die "$img: not the proven rootfs (sha256 $ROOTFS_SHA256)"
 	rm -rf "$out"
@@ -289,19 +319,23 @@ fetch_proven_rootfs() {
 
 # --- main -------------------------------------------------------------------
 
-need sha256sum
-if [ $# -eq 0 ]; then
-	set -- debian armbian firmware
-	[ -z "${ARMBIAN_6_18_38_IMAGE_DEB:-}" ] || set -- "$@" armbian-6.18.38
-	[ -z "${PROVEN_ROOTFS:-}" ] || set -- "$@" proven-rootfs
-fi
 for what in "$@"; do
 	case $what in
 	debian | armbian | armbian-6.18.38 | firmware | proven-rootfs) ;;
-	-h | --help) sed -n '3,/^$/s/^# \{0,1\}//p' "$0"; exit 0 ;;
-	*) die "unknown input '$what' (debian, armbian, armbian-6.18.38, firmware, proven-rootfs)" ;;
+	-h | --help) usage; exit 0 ;;
+	*)
+		printf "fetch-inputs.sh: unknown input '%s' (debian, armbian, armbian-6.18.38, firmware, proven-rootfs; -h for help)\n" "$what" >&2
+		exit 2
+		;;
 	esac
 done
+# EXPLICIT=1: the inputs were named, so an optional one must succeed too
+EXPLICIT=1
+if [ $# -eq 0 ]; then
+	EXPLICIT=0
+	set -- debian armbian firmware armbian-6.18.38 proven-rootfs
+fi
+need sha256sum python3
 mkdir -p "$CACHE"
 for what in "$@"; do "fetch_${what//[.-]/_}"; done
 rmdir "$CACHE/dl" 2>/dev/null || true

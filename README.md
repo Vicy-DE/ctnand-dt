@@ -20,8 +20,13 @@ a kernel module.
 
 ```sh
 make fetch    # once: pinned test inputs into .cache/ (about 85 MB of downloads)
-make check    # every test; exit status 0 = all passed
+make check    # every test of the overlay; exit status 0 = all passed
 ```
+
+A second test compares the resulting Debian system (DTB + overlay, kernel
+configuration, drivers, initramfs, WiFi firmware) with the Armbian system the
+boards are proven with: `make equivalence`, or `make test` for both
+([Equivalence with the proven system](#equivalence-with-the-proven-system-make-equivalence)).
 
 ctnand-dt is one part of
 [cubietruck-nand](https://github.com/Vicy-DE/cubietruck-nand). The design
@@ -36,11 +41,12 @@ documents cited below as `designs/…` are in that repository.
 | `generated/ctnand-layout.sh` | Shell constants (`CTNAND_*`) for the installer and tools |
 | `generated/LAYOUT.md` | The layout as tables |
 | `ctnand.dtso` / `ctnand.dtbo` | The overlay, source and committed build |
-| `Makefile` | `make` regenerates and rebuilds, `make fetch` downloads the test inputs, `make check` runs the tests |
+| `Makefile` | `make` regenerates and rebuilds, `make fetch` downloads the test inputs, `make check` runs the tests; `make fetch-all`, `make equivalence` and `make test` include the equivalence test |
 | `fetch.sh` | Downloads the pinned third-party test inputs into `.cache/` and verifies them |
 | `check-overlay.sh` | All tests (below) |
 | `test/uboot-fdt-apply.c` | Applies the overlay with U-Boot's own libfdt, as `sysboot` does |
 | `requirements-dtschema.txt` | Pinned Python packages for the `dt-validate` step |
+| `test/equivalence/` | Equivalence test against the proven Armbian system: scripts, `accepted-risks.ini`, [README](test/equivalence/README.md), [full report](test/equivalence/REPORT.md) |
 
 ## Flash layout
 
@@ -397,6 +403,38 @@ What is checked:
 
 The first run builds `build/processed-schema.json` from the bindings (about
 30 s); later runs take about 15 s.
+
+## Equivalence with the proven system: `make equivalence`
+
+`make check` shows that the overlay is correct. The equivalence test in
+[test/equivalence/](test/equivalence/README.md) asks the other question: is
+the new system (Debian 6.12.121 armmp DTB + `ctnand.dtbo`, Debian's kernel
+configuration and firmware) equivalent to the proven one (Armbian 6.18 DTB +
+BSP NAND overlay, Armbian 6.18.38) for every peripheral that worked? It needs
+neither the board nor root rights and loads no module.
+
+```sh
+make fetch-all      # once: inputs of both tests; the Debian kernel package is downloaded once
+make test           # make check, then make equivalence
+```
+
+Each row of its report is PASS, INTENDED (the NAND stack), DRIFT (differs
+without effect) or REGRESSION-RISK. Result: **317 PASS, 29 INTENDED,
+82 DRIFT, 3 REGRESSION-RISK**, all three accepted:
+
+| ID | Risk | Settled by |
+|---|---|---|
+| R1 | Debian's DTB keeps the WiFi out-of-band interrupt (PH10) that Armbian's removed | bench cold-boot test; fallback: hook-generated merged DTB with the property deleted |
+| R2 | `ubifs.ko` needs the `zstd` crypto module, which initramfs-tools does not add | packaging: the ctnand-boot initramfs hook adds `zstd`, `ubi`, `ubifs`, `deflate`, `sunxi_wdt` |
+| R3 | Cypress WiFi firmware 5.90.254 instead of the proven AP6210 5.90.195.89 | bench test; fallback: the proven blob under the board-specific name |
+
+`make equivalence` exits 0 while every REGRESSION-RISK it finds is listed in
+`test/equivalence/accepted-risks.ini` with its current fingerprint, and
+non-zero on a new or changed one, so it can gate a new Debian kernel, DTB or
+overlay. The two tests are independent: `make check` writes `build/` and
+`.cache/` here, the equivalence test only below `test/equivalence/`. Its
+README has the conclusions, the Debian image checklist (packages, initramfs
+modules, firmware) and how to accept or review a risk.
 
 ## Open items
 

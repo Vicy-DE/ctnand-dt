@@ -21,6 +21,8 @@
 #
 # environment:
 #   CTNAND_CACHE   where to put everything (default: .cache next to this script)
+#   EQ_CACHE       cache of the equivalence test (default: test/equivalence/.cache);
+#                  if it already holds the same DTB, that copy is used
 
 set -euo pipefail
 
@@ -138,11 +140,22 @@ tree_sha256() {
 # --- dtb --------------------------------------------------------------------
 
 fetch_dtb() {
-	local dir=$CACHE/debian deb member flag
+	local dir=$CACHE/debian deb member flag shared
 	local dtb=$dir/$DTB_NAME path=./usr/lib/linux-image-$DEB_KVER/$DTB_NAME
 	say "dtb: $DTB_NAME of linux-image-$DEB_KVER"
 	if has_sha256 "$dtb" "$DTB_SHA256"; then
 		say "  up to date"
+		return
+	fi
+	# The equivalence test unpacks the same package (test/equivalence/
+	# fetch-inputs.sh, same pins): take its copy of the DTB rather than
+	# download the package a second time. "make fetch-all" fetches in that order.
+	shared=${EQ_CACHE:-$HERE/test/equivalence/.cache}/debian/$DTB_NAME
+	if has_sha256 "$shared" "$DTB_SHA256"; then
+		mkdir -p "$dir"
+		cp "$shared" "$dtb.part"
+		mv "$dtb.part" "$dtb"
+		say "  copied from $shared (same package, sha256 verified)"
 		return
 	fi
 	need curl tar

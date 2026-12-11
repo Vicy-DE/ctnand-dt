@@ -1,10 +1,18 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# make          regenerate generated/ from layout.json and rebuild ctnand.dtbo
-# make fetch    download the pinned test inputs into .cache/ (fetch.sh)
-# make check    run every test (check-overlay.sh); changes nothing but build/
-# make clean    remove build/
-# make distclean  remove build/ and .cache/
+# make              regenerate generated/ from layout.json and rebuild ctnand.dtbo
+# make fetch        download the pinned inputs of "make check" into .cache/
+#                   (fetch.sh)
+# make check        test the overlay (check-overlay.sh); changes nothing but
+#                   build/
+# make fetch-all    the inputs of "make check" and of "make equivalence"; the
+#                   Debian kernel package both need is downloaded once
+# make equivalence  compare the new Debian system with the proven Armbian one
+#                   (test/equivalence/README.md); changes nothing but
+#                   test/equivalence/build/
+# make test         check, then equivalence
+# make clean        remove build/ and test/equivalence/build/
+# make distclean    clean, and remove .cache/ and test/equivalence/.cache/
 #
 # generated/ and ctnand.dtbo are committed, so both targets of "all" always
 # run: they are cheap, their output is deterministic, and file timestamps
@@ -20,7 +28,7 @@ PYTHON ?= python3
 # Debian DTB to test against; empty = the default of check-overlay.sh
 STOCK_DTB ?=
 
-.PHONY: all generate dtbo fetch check clean distclean
+.PHONY: all generate dtbo fetch fetch-all check equivalence test clean distclean
 
 all: generate dtbo
 
@@ -34,11 +42,26 @@ dtbo: generate
 fetch:
 	./fetch.sh
 
+# The equivalence test's inputs first: fetch.sh then finds Debian's DTB in
+# test/equivalence/.cache/ and does not download the package again.
+fetch-all:
+	$(MAKE) -C test/equivalence fetch
+	./fetch.sh
+
 check:
 	./check-overlay.sh $(STOCK_DTB)
 
+# The two tests share no output: check-overlay.sh writes build/ only,
+# equivalence.sh test/equivalence/build/ only.
+equivalence:
+	$(MAKE) -C test/equivalence equivalence
+
+test: check equivalence
+
 clean:
 	rm -rf build
+	$(MAKE) -C test/equivalence clean
 
-distclean: clean
-	rm -rf .cache
+distclean:
+	rm -rf build .cache
+	$(MAKE) -C test/equivalence distclean
