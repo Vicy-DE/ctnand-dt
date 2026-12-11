@@ -28,7 +28,9 @@ README has the conclusions.
 **317 PASS, 29 INTENDED, 82 DRIFT, 3 REGRESSION-RISK** (inputs as in
 `REPORT.md`: proven kernel 6.18.38, proven firmware read from the rootfs
 image). With only the downloadable inputs (6.18.35, recorded firmware hashes)
-the classification is the same.
+the classification is the same: a fresh clone that downloaded everything
+(`make fetch` without local copies, then `make equivalence`) gave 314 PASS,
+29 INTENDED, 82 DRIFT and the same 3 REGRESSION-RISK items.
 
 | Peripheral | Proven driver | New driver | Status | Why |
 |---|---|---|---|---|
