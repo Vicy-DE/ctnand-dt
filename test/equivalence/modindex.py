@@ -18,8 +18,11 @@ be deleted afterwards:
   image.txt          how the image was decompressed, for the record
 
 Nothing is executed and nothing is loaded: .ko files are read as ELF data.
-Python standard library only.
+Python standard library only. Exit status: 0 done, 1 the package cannot be
+indexed (message on stderr), 2 usage.
 """
+
+from __future__ import annotations
 
 import gzip
 import lzma
@@ -28,28 +31,41 @@ import re
 import struct
 import sys
 import zlib
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 try:
     from compression import zstd as _zstd      # Python >= 3.14
 except ImportError:                            # pragma: no cover
     _zstd = None
 
+KO_SUFFIX = re.compile(r"\.ko(\.(xz|gz|zst))?$")
 
-def read_ko(path):
+
+class PackageError(Exception):
+    """The package cannot be indexed; the message says why."""
+
+
+def read_ko(path: str) -> bytes:
+    """The (decompressed) ELF data of one module file."""
     with open(path, "rb") as f:
         data = f.read()
-    if path.endswith(".xz"):
-        data = lzma.decompress(data)
-    elif path.endswith(".gz"):
-        data = gzip.decompress(data)
-    elif path.endswith(".zst"):
-        if _zstd is None:
-            raise SystemExit("modindex.py: %s: zstd needs Python >= 3.14" % path)
-        data = _zstd.decompress(data)
+    try:
+        if path.endswith(".xz"):
+            data = lzma.decompress(data)
+        elif path.endswith(".gz"):
+            data = gzip.decompress(data)
+        elif path.endswith(".zst"):
+            if _zstd is None:
+                raise PackageError("%s: zstd-compressed modules need Python >= 3.14 "
+                                  "(compression.zstd)" % path)
+            data = _zstd.decompress(data)
+    except (lzma.LZMAError, OSError, EOFError, zlib.error) as e:
+        raise PackageError("%s: cannot decompress (%s)" % (path, e)) from e
     return data
 
 
-def elf_section(data, wanted):
+def elf_section(data: bytes, wanted: str) -> bytes:
+    """Contents of the ELF section named wanted, b"" if there is none."""
     if data[:4] != b"\x7fELF":
         raise ValueError("not ELF")
     is64 = data[4] == 2
@@ -57,11 +73,12 @@ def elf_section(data, wanted):
     if is64:
         shoff, = struct.unpack_from(end + "Q", data, 0x28)
         shentsize, shnum, shstrndx = struct.unpack_from(end + "HHH", data, 0x3A)
-        fmt, off_i, size_i = end + "IIQQQQIIQQ", 4, 5
+        fmt = end + "IIQQQQIIQQ"
     else:
         shoff, = struct.unpack_from(end + "I", data, 0x20)
         shentsize, shnum, shstrndx = struct.unpack_from(end + "HHH", data, 0x2E)
-        fmt, off_i, size_i = end + "IIIIIIIIII", 4, 5
+        fmt = end + "IIIIIIIIII"
+    off_i, size_i = 4, 5        # sh_offset, sh_size in both layouts
     hdrs = [struct.unpack_from(fmt, data, shoff + i * shentsize) for i in range(shnum)]
     strtab = hdrs[shstrndx]
     names = data[strtab[off_i]:strtab[off_i] + strtab[size_i]]
@@ -72,8 +89,9 @@ def elf_section(data, wanted):
     return b""
 
 
-def modinfo(data):
-    out = {}
+def modinfo(data: bytes) -> Dict[str, List[str]]:
+    """The key=value items of a module's .modinfo section."""
+    out: Dict[str, List[str]] = {}
     for item in elf_section(data, ".modinfo").split(b"\0"):
         if b"=" in item:
             k, v = item.split(b"=", 1)
@@ -81,15 +99,13 @@ def modinfo(data):
     return out
 
 
-def modname(path):
-    base = os.path.basename(path)
-    base = re.sub(r"\.ko(\.(xz|gz|zst))?$", "", base)
-    return base.replace("-", "_")
+def modname(path: str) -> str:
+    return KO_SUFFIX.sub("", os.path.basename(path)).replace("-", "_")
 
 
 # --- kernel image -----------------------------------------------------------
 
-def decompress_image(blob):
+def decompress_image(blob: bytes) -> Tuple[bytes, str]:
     """Return (Image, method) for an ARM zImage (or an uncompressed Image)."""
     tries = []
     for magic, method in ((b"\xfd7zXZ\x00", "xz"), (b"\x1f\x8b\x08", "gzip"),
@@ -112,14 +128,15 @@ def decompress_image(blob):
                     if _zstd is None:
                         continue
                     out = _zstd.ZstdDecompressor().decompress(blob[pos:])
-            except Exception:
+            except Exception:   # a magic number inside other data: try the next
                 continue
             if len(out) > 1 << 20:
                 tries.append((len(out), out, "%s at offset %#x" % (method, pos)))
                 break
     if not tries:
-        raise SystemExit("modindex.py: no compressed kernel found in the image "
-                         "(supported: xz, gzip, zstd, lzma)")
+        raise PackageError("no compressed kernel found in the image (supported: "
+                          "xz, gzip, lzma%s)" % (", zstd" if _zstd else
+                                                 "; zstd needs Python >= 3.14"))
     tries.sort(key=lambda t: -t[0])
     return tries[0][1], tries[0][2]
 
@@ -127,7 +144,7 @@ def decompress_image(blob):
 OFID = re.compile(rb"[A-Za-z0-9][\x21-\x7e]{0,126}\x00")
 
 
-def of_ids(image):
+def of_ids(image: bytes) -> Set[str]:
     """Compatible fields of struct of_device_id: char compatible[128] at a
     4-byte aligned offset, the string NUL-padded to the full 128 bytes."""
     found = set()
@@ -144,90 +161,120 @@ def of_ids(image):
     return found
 
 
-def main():
-    if len(sys.argv) != 4:
-        raise SystemExit(__doc__)
-    root, kver, out = sys.argv[1:]
-    moddir = None
+# --- the package ------------------------------------------------------------
+
+def find_moddir(root: str, kver: str) -> str:
     for cand in ("lib/modules", "usr/lib/modules"):
         d = os.path.join(root, cand, kver)
         if os.path.isdir(os.path.join(d, "kernel")):
-            moddir = d
-            break
-    if moddir is None:
-        raise SystemExit("modindex.py: no modules for %s below %s" % (kver, root))
-    os.makedirs(out, exist_ok=True)
+            return d
+    raise PackageError("no modules for %s below %s (expected "
+                      "[usr/]lib/modules/%s/kernel)" % (kver, root, kver))
 
-    mods, aliases = [], []
+
+def first_existing(paths: Iterable[str]) -> Optional[str]:
+    for p in paths:
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def index_modules(moddir: str) -> Tuple[List[Tuple[str, ...]], List[Tuple[str, str]]]:
+    """(modules.tsv rows, aliases.tsv rows), both sorted."""
+    mods: List[Tuple[str, ...]] = []
+    aliases: List[Tuple[str, str]] = []
     for dirpath, _dirs, files in os.walk(moddir):
         for fn in files:
-            if not re.search(r"\.ko(\.(xz|gz|zst))?$", fn):
+            if not KO_SUFFIX.search(fn):
                 continue
             path = os.path.join(dirpath, fn)
-            info = modinfo(read_ko(path))
+            try:
+                info = modinfo(read_ko(path))
+            except (ValueError, struct.error, IndexError) as e:
+                raise PackageError("%s: not a kernel module (%s)" % (path, e)) from e
             name = modname(path)
-            rel = os.path.relpath(path, moddir)
-            mods.append((name, rel, ",".join(x.replace("-", "_") for x in ",".join(info.get("depends", [])).split(",") if x),
+            depends = ",".join(info.get("depends", [])).split(",")
+            mods.append((name, os.path.relpath(path, moddir),
+                         ",".join(x.replace("-", "_") for x in depends if x),
                          ";".join(info.get("firmware", [])),
                          ";".join(info.get("softdep", []))))
-            for a in info.get("alias", []):
-                aliases.append((name, a))
+            aliases.extend((name, a) for a in info.get("alias", []))
     mods.sort()
     aliases.sort()
-    with open(os.path.join(out, "modules.tsv"), "w") as f:
-        for m in mods:
-            f.write("\t".join(m) + "\n")
-    with open(os.path.join(out, "aliases.tsv"), "w") as f:
-        for a in aliases:
-            f.write("\t".join(a) + "\n")
+    return mods, aliases
 
-    def first(*names):
-        for n in names:
-            for base in (moddir, os.path.join(root, "usr/lib/linux-image-" + kver)):
-                p = os.path.join(base, n)
-                if os.path.exists(p):
-                    return p
-        return None
 
-    builtin = []
-    p = first("modules.builtin")
-    if p:
-        with open(p) as f:
-            builtin = sorted(modname(l.strip()) for l in f if l.strip())
-    with open(os.path.join(out, "builtin.txt"), "w") as f:
-        f.write("".join(b + "\n" for b in builtin))
+def read_builtin(path: Optional[str]) -> List[str]:
+    """Module names of modules.builtin."""
+    if path is None:
+        return []
+    with open(path) as f:
+        return sorted(modname(line.strip()) for line in f if line.strip())
 
-    balias = []
-    p = first("modules.builtin.modinfo")
-    if p:
-        with open(p, "rb") as f:
-            for item in f.read().split(b"\0"):
-                item = item.decode(errors="replace")
-                m = re.match(r"([^.=]+)\.alias=(.*)", item)
+
+def read_builtin_aliases(path: Optional[str]) -> List[Tuple[str, str]]:
+    """(module, alias) of modules.builtin.modinfo."""
+    out = []
+    if path is not None:
+        with open(path, "rb") as f:
+            for raw in f.read().split(b"\0"):
+                m = re.match(r"([^.=]+)\.alias=(.*)", raw.decode(errors="replace"))
                 if m:
-                    balias.append((m.group(1).replace("-", "_"), m.group(2)))
-    with open(os.path.join(out, "builtin-aliases.tsv"), "w") as f:
-        for a in sorted(balias):
-            f.write("\t".join(a) + "\n")
+                    out.append((m.group(1).replace("-", "_"), m.group(2)))
+    return sorted(out)
 
-    vmlinuz = None
-    for cand in ("boot/vmlinuz-" + kver, "usr/lib/linux-image-%s/vmlinuz" % kver):
-        if os.path.exists(os.path.join(root, cand)):
-            vmlinuz = os.path.join(root, cand)
-            break
+
+def write_lines(path: str, lines: Iterable[str]) -> None:
+    with open(path, "w") as f:
+        f.write("".join(line + "\n" for line in lines))
+
+
+def build_index(root: str, kver: str, out: str) -> str:
+    """Write the index of the package unpacked at root; returns a summary."""
+    moddir = find_moddir(root, kver)
+    image_dir = os.path.join(root, "usr/lib/linux-image-" + kver)
+    vmlinuz = first_existing([os.path.join(root, "boot/vmlinuz-" + kver),
+                              os.path.join(image_dir, "vmlinuz")])
     if vmlinuz is None:
-        raise SystemExit("modindex.py: no vmlinuz-%s in %s" % (kver, root))
+        raise PackageError("no vmlinuz-%s in %s" % (kver, root))
+    os.makedirs(out, exist_ok=True)
+
+    mods, aliases = index_modules(moddir)
+    write_lines(os.path.join(out, "modules.tsv"), ("\t".join(m) for m in mods))
+    write_lines(os.path.join(out, "aliases.tsv"), ("\t".join(a) for a in aliases))
+
+    builtin = read_builtin(first_existing(
+        os.path.join(d, "modules.builtin") for d in (moddir, image_dir)))
+    write_lines(os.path.join(out, "builtin.txt"), builtin)
+    balias = read_builtin_aliases(first_existing(
+        os.path.join(d, "modules.builtin.modinfo") for d in (moddir, image_dir)))
+    write_lines(os.path.join(out, "builtin-aliases.tsv"), ("\t".join(a) for a in balias))
+
     with open(vmlinuz, "rb") as f:
         image, how = decompress_image(f.read())
     ids = of_ids(image)
-    with open(os.path.join(out, "image-ofids.txt"), "w") as f:
-        f.write("".join(s + "\n" for s in sorted(ids)))
-    with open(os.path.join(out, "image.txt"), "w") as f:
-        f.write("vmlinuz-%s: %s, %d bytes decompressed, %d of_device_id compatibles\n"
-                % (kver, how, len(image), len(ids)))
-    print("modindex: %s: %d modules, %d aliases, %d built-in, %d image compatibles (%s)"
-          % (kver, len(mods), len(aliases), len(builtin), len(ids), how))
+    write_lines(os.path.join(out, "image-ofids.txt"), sorted(ids))
+    write_lines(os.path.join(out, "image.txt"), [
+        "vmlinuz-%s: %s, %d bytes decompressed, %d of_device_id compatibles"
+        % (kver, how, len(image), len(ids))])
+    return ("%s: %d modules, %d aliases, %d built-in, %d image compatibles (%s)"
+            % (kver, len(mods), len(aliases), len(builtin), len(ids), how))
+
+
+def main(argv: Sequence[str]) -> int:
+    if len(argv) == 2 and argv[1] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if len(argv) != 4:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    try:
+        print("modindex: " + build_index(*argv[1:]))
+    except (PackageError, OSError) as e:
+        print("modindex.py: %s" % e, file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main(sys.argv))

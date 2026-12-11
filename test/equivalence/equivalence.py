@@ -16,26 +16,44 @@ Every item gets one status:
                    module loaded by udev)
   REGRESSION-RISK  differs in a way that may break something that worked, or
                    cannot be shown equivalent without the board
+  SKIP             not compared: an optional, local-only input was not given
 
 Run through equivalence.sh (make equivalence); see README.md.
-Exit status: 0 no REGRESSION-RISK, 1 at least one, 2 could not run.
+Exit status: 0 no REGRESSION-RISK, or every one is accepted in the file given
+with --accepted-risks (risks.py); 1 a REGRESSION-RISK that is new or changed
+(without --accepted-risks: any); 2 could not run.
 Python standard library only; nothing is executed or loaded.
 """
+
+from __future__ import annotations
 
 import argparse
 import hashlib
 import os
 import re
 import sys
+from dataclasses import dataclass, field
+from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from fdt import FDT, rendered_props, references  # noqa: E402
+import risks  # noqa: E402
+from fdt import FDT, FdtError, Node, references, rendered_props  # noqa: E402
 
 PASS, INTENDED, DRIFT, RISK = "PASS", "INTENDED", "DRIFT", "REGRESSION-RISK"
 RANK = {PASS: 0, INTENDED: 1, DRIFT: 2, RISK: 3}
+SKIP = "SKIP"       # outside the ranking: says nothing about equivalence
+
+# A provider is (kind, name, compatible): kind is "built-in", "module",
+# "out-of-tree" or "core".
+Provider = Tuple[str, str, str]
+Verdict = Tuple[str, str]       # (status, explanation)
 
 
-def worst(statuses, default=PASS):
+class InputError(Exception):
+    """An input of the test is missing or unreadable."""
+
+
+def worst(statuses: Iterable[str], default: str = PASS) -> str:
     out = default
     for s in statuses:
         if RANK[s] > RANK[out]:
@@ -81,14 +99,14 @@ KNOWN_NODES = [
 ]
 
 
-def classify_prop(path, prop):
+def classify_prop(path: str, prop: str) -> Verdict:
     for pr, pp, st, why in KNOWN_PROPS:
         if re.search(pr, path) and re.search(pp, prop):
             return st, why
     return RISK, "unexplained difference"
 
 
-def classify_node(path):
+def classify_node(path: str) -> Optional[Verdict]:
     for pr, st, why in KNOWN_NODES:
         if re.search(pr, path):
             return st, why
@@ -218,21 +236,29 @@ KCONFIG_NOTES = {
 }
 
 
-def read_config(path):
+def read_text(path: str) -> str:
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError as e:
+        raise InputError("%s: %s (run fetch-inputs.sh)" % (path, e.strerror)) from e
+
+
+def read_config(path: str) -> Dict[str, str]:
+    """CONFIG_ symbol (without the prefix) -> y, m, n or its value."""
     vals = {}
-    with open(path) as f:
-        for line in f:
-            m = re.match(r"^CONFIG_([A-Za-z0-9_]+)=(.*)$", line)
-            if m:
-                vals[m.group(1)] = m.group(2).strip('"')
-                continue
-            m = re.match(r"^# CONFIG_([A-Za-z0-9_]+) is not set", line)
-            if m:
-                vals[m.group(1)] = "n"
+    for line in read_text(path).split("\n"):
+        m = re.match(r"^CONFIG_([A-Za-z0-9_]+)=(.*)$", line)
+        if m:
+            vals[m.group(1)] = m.group(2).strip('"')
+            continue
+        m = re.match(r"^# CONFIG_([A-Za-z0-9_]+) is not set", line)
+        if m:
+            vals[m.group(1)] = "n"
     return vals
 
 
-def tristate(cfg, sym):
+def tristate(cfg: Dict[str, str], sym: str) -> str:
     v = cfg.get(sym)
     if v is None:
         return "-"
@@ -252,7 +278,7 @@ KCONFIG_SAME_NOTES = {
 }
 
 
-def kconfig_status(sym, group, p, n):
+def kconfig_status(sym: str, group: str, p: str, n: str) -> Verdict:
     p_on, n_on = p in ("y", "m"), n in ("y", "m")
     if p == n and sym in KCONFIG_SAME_NOTES:
         return KCONFIG_SAME_NOTES[sym]
@@ -274,35 +300,41 @@ def kconfig_status(sym, group, p, n):
 # ---------------------------------------------------------------------------
 # Kernel index (modindex.py)
 
+def read_tsv(path: str, columns: int) -> List[List[str]]:
+    """Rows of a tab-separated index file, padded to columns fields."""
+    return [(line.split("\t", columns - 1) + [""] * columns)[:columns]
+            for line in read_text(path).split("\n") if line]
+
+
+@dataclass
+class Module:
+    path: str
+    deps: List[str]
+    firmware: List[str]
+    softdep: str
+
+
 class Kernel:
-    def __init__(self, label, d):
+    """One kernel as fetch-inputs.sh left it: config, kver and modindex.py's index."""
+
+    def __init__(self, label: str, d: str) -> None:
         self.label = label
         self.dir = d
-        self.kver = open(os.path.join(d, "kver")).read().strip()
+        self.kver = read_text(os.path.join(d, "kver")).strip()
         self.config = read_config(os.path.join(d, "config"))
         ix = os.path.join(d, "index")
-        self.modules = {}
-        with open(os.path.join(ix, "modules.tsv")) as f:
-            for line in f:
-                name, path, deps, fw, soft = (line.rstrip("\n").split("\t") + [""] * 5)[:5]
-                self.modules[name] = {"path": path, "deps": [x for x in deps.split(",") if x],
-                                      "firmware": [x for x in fw.split(";") if x],
-                                      "softdep": soft}
-        self.aliases = []
-        with open(os.path.join(ix, "aliases.tsv")) as f:
-            for line in f:
-                name, alias = line.rstrip("\n").split("\t", 1)
-                self.aliases.append((name, alias))
-        self.builtin = set(open(os.path.join(ix, "builtin.txt")).read().split())
-        self.builtin_aliases = []
-        with open(os.path.join(ix, "builtin-aliases.tsv")) as f:
-            for line in f:
-                name, alias = line.rstrip("\n").split("\t", 1)
-                self.builtin_aliases.append((name, alias))
-        self.image_ofids = set(open(os.path.join(ix, "image-ofids.txt")).read().split("\n")) - {""}
-        self.image_info = open(os.path.join(ix, "image.txt")).read().strip()
+        self.modules: Dict[str, Module] = {}
+        for name, path, deps, fw, soft in read_tsv(os.path.join(ix, "modules.tsv"), 5):
+            self.modules[name] = Module(path, [x for x in deps.split(",") if x],
+                                        [x for x in fw.split(";") if x], soft)
+        self.aliases = [(n, a) for n, a in read_tsv(os.path.join(ix, "aliases.tsv"), 2)]
+        self.builtin = set(read_text(os.path.join(ix, "builtin.txt")).split())
+        self.builtin_aliases = [
+            (n, a) for n, a in read_tsv(os.path.join(ix, "builtin-aliases.tsv"), 2)]
+        self.image_ofids = set(read_text(os.path.join(ix, "image-ofids.txt")).split("\n")) - {""}
+        self.image_info = read_text(os.path.join(ix, "image.txt")).strip()
 
-    def of_provider(self, compat):
+    def of_provider(self, compat: str) -> Optional[Tuple[str, str]]:
         """('built-in', names) / ('module', names) / None for one compatible;
         names lists every driver that matches (udev loads all of them)."""
         pat = re.compile(r"^of:N\*T\*C%s(C\*)?$" % re.escape(compat))
@@ -316,7 +348,7 @@ class Kernel:
             return ("module", ", ".join(m))
         return None
 
-    def alias_provider(self, alias_glob):
+    def alias_provider(self, alias_glob: str) -> Optional[Tuple[str, str]]:
         for name, a in self.aliases:
             if a == alias_glob:
                 return ("module", name)
@@ -325,18 +357,20 @@ class Kernel:
                 return ("built-in", name)
         return None
 
-    def closure(self, names):
-        out, todo = [], list(names)
+    def closure(self, names: Iterable[str]) -> List[str]:
+        """names and everything they depend on (modules.dep order)."""
+        out: List[str] = []
+        todo = list(names)
         while todo:
             m = todo.pop(0)
             if m in out:
                 continue
             out.append(m)
             if m in self.modules:
-                todo.extend(self.modules[m]["deps"])
+                todo.extend(self.modules[m].deps)
         return out
 
-    def kind(self, name):
+    def kind(self, name: str) -> Optional[str]:
         if name in self.builtin:
             return "built-in"
         if name in self.modules:
@@ -360,7 +394,7 @@ CORE_COMPAT = {
 }
 
 
-def provider(kernel, compats):
+def provider(kernel: Kernel, compats: Sequence[str]) -> Optional[Provider]:
     for c in compats:
         if c in OUT_OF_TREE:
             return ("out-of-tree", OUT_OF_TREE[c], c)
@@ -378,7 +412,7 @@ def provider(kernel, compats):
     return None
 
 
-def fmt_provider(p):
+def fmt_provider(p: Optional[Provider]) -> str:
     if p is None:
         return "none"
     kind, name, _c = p
@@ -392,66 +426,113 @@ def fmt_provider(p):
 # ---------------------------------------------------------------------------
 # Report
 
+@dataclass
+class Row:
+    item: str
+    status: str
+    proven: str = ""
+    new: str = ""
+    note: str = ""
+    key: str = ""                   # "<section id>:<name>", see risks.py
+    facts: Tuple[str, ...] = ()     # what a risk's fingerprint covers
+
+    def as_risk(self) -> risks.Found:
+        return risks.Found(self.key, risks.fingerprint(self.key, self.facts),
+                           self.item, self.proven, self.new, self.note)
+
+
+@dataclass
+class Section:
+    id: str
+    title: str
+    intro: str = ""
+    rows: List[Row] = field(default_factory=list)
+
+
+SUMMARY = "summary"     # its rows repeat the others: not counted, not gated
+
+
 class Report:
-    def __init__(self):
-        self.sections = []
+    def __init__(self) -> None:
+        self.sections: List[Section] = []
 
-    def section(self, title, intro=""):
-        self.sections.append({"title": title, "intro": intro, "rows": []})
+    def section(self, sid: str, title: str, intro: str = "") -> None:
+        self.sections.append(Section(sid, title, intro))
 
-    def add(self, item, status, proven="", new="", note=""):
-        assert status in RANK, status
-        self.sections[-1]["rows"].append(
-            {"item": item, "status": status, "proven": proven, "new": new, "note": note})
+    def add(self, item: str, status: str, proven: str = "", new: str = "", note: str = "",
+            key: Optional[str] = None, facts: Optional[Sequence[str]] = None) -> None:
+        """Add a row to the current section. key names the row in
+        accepted-risks.ini (default: item); facts is what its fingerprint
+        covers (default: the proven and the new column)."""
+        if status not in RANK and status != SKIP:
+            raise ValueError("unknown status %r" % status)
+        sec = self.sections[-1]
+        sec.rows.append(Row(item, status, proven, new, note,
+                            "%s:%s" % (sec.id, item if key is None else key),
+                            (proven, new) if facts is None else tuple(facts)))
 
-    def rows(self):
+    def rows(self, status: Optional[str] = None) -> Iterator[Row]:
+        """The rows of every section but the summary."""
         for s in self.sections:
-            for r in s["rows"]:
-                yield s["title"], r
+            if s.id != SUMMARY:
+                yield from (r for r in s.rows if status in (None, r.status))
 
-    def counts(self):
-        """per status, without the summary rows (they repeat the others)"""
-        c = {k: 0 for k in RANK}
-        for t, r in self.rows():
-            if not t.startswith("0."):
-                c[r["status"]] += 1
+    def counts(self) -> Dict[str, int]:
+        c = {k: 0 for k in (*RANK, SKIP)}
+        for r in self.rows():
+            c[r.status] += 1
         return c
 
-    def text(self):
+    def result_line(self) -> str:
+        c = self.counts()
+        return ", ".join("%d %s" % (c[k], k) for k in c if k != SKIP or c[k])
+
+    def text(self) -> str:
         out = []
         for s in self.sections:
-            out.append("\n== %s" % s["title"])
-            for r in s["rows"]:
-                line = "%-15s  %s" % (r["status"], r["item"])
-                if r["status"] != PASS and (r["proven"] or r["new"]):
-                    line += "  [proven: %s | new: %s]" % (r["proven"] or "-", r["new"] or "-")
-                if r["note"] and r["status"] != PASS:
-                    line += "  -- " + r["note"]
+            out.append("\n== %s" % s.title)
+            for r in s.rows:
+                line = "%-15s  %s" % (r.status, r.item)
+                if r.status != PASS and (r.proven or r.new):
+                    line += "  [proven: %s | new: %s]" % (r.proven or "-", r.new or "-")
+                if r.note and r.status != PASS:
+                    line += "  -- " + r.note
                 out.append(line)
         return "\n".join(out) + "\n"
 
-    def markdown(self, header):
-        def cell(x):
+    def markdown(self, header: str) -> str:
+        def cell(x: str) -> str:
             if not x:
                 return ""
             x = str(x).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
             return x.replace("|", "\\|").replace("\n", "<br>")
         out = [header]
         for s in self.sections:
-            out.append("\n## %s\n" % s["title"])
-            if s["intro"]:
-                out.append(s["intro"] + "\n")
+            out.append("\n## %s\n" % s.title)
+            if s.intro:
+                out.append(s.intro + "\n")
             out.append("| Item | Proven | New | Status | Note |")
             out.append("|---|---|---|---|---|")
-            for r in s["rows"]:
+            for r in s.rows:
                 out.append("| %s | %s | %s | %s | %s |" % (
-                    cell(r["item"]), cell(r["proven"]), cell(r["new"]),
-                    "**%s**" % r["status"] if r["status"] == RISK else r["status"],
-                    cell(r["note"])))
+                    cell(r.item), cell(r.proven), cell(r.new),
+                    "**%s**" % r.status if r.status == RISK else r.status,
+                    cell(r.note)))
         return "\n".join(out) + "\n"
 
 
-def sha256(path):
+@dataclass
+class Results:
+    """What the summary section needs from the detailed ones."""
+    dt: Dict[str, str] = field(default_factory=dict)            # node path -> status
+    drv: Dict[str, Tuple[str, Optional[Provider], Optional[Provider]]] = field(
+        default_factory=dict)                                   # node path -> status, drivers
+    kconfig: Dict[str, List[str]] = field(default_factory=dict)  # group -> statuses
+    initramfs: List[Tuple[str, str]] = field(default_factory=list)  # (module, status)
+    fw_status: str = PASS
+
+
+def sha256(path: str) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -459,7 +540,7 @@ def sha256(path):
     return h.hexdigest()
 
 
-def short(s, n=90):
+def short(s: object, n: int = 90) -> str:
     s = str(s)
     return s if len(s) <= n else s[:n - 3] + "..."
 
@@ -467,9 +548,9 @@ def short(s, n=90):
 # ---------------------------------------------------------------------------
 # 1. Device tree
 
-def pin_refs(fdt):
+def pin_refs(fdt: FDT) -> Dict[str, Set[str]]:
     """group path -> set of enabled nodes that reference it via pinctrl-N"""
-    refs = {}
+    refs: Dict[str, Set[str]] = {}
     for n in fdt.walk():
         if not fdt.enabled(n):
             continue
@@ -479,14 +560,14 @@ def pin_refs(fdt):
     return refs
 
 
-def is_pin_group(fdt, node):
+def is_pin_group(fdt: FDT, node: Node) -> bool:
     return node.parent is not None and node.parent.path == PIO and (
         "pins" in node.props or "groups" in node.props)
 
 
-def dt_section(rep, P, N, results):
+def dt_section(rep: Report, P: FDT, N: FDT, results: Results) -> None:
     rep.section(
-        "1. Device tree, node by node",
+        "dt", "1. Device tree, node by node",
         "Merged proven DTB (Armbian 6.18 + BSP NAND overlay) against merged "
         "new DTB (Debian 6.12 + ctnand.dtbo). Every node that is enabled in "
         "either tree is compared property by property; phandle references are "
@@ -503,7 +584,7 @@ def dt_section(rep, P, N, results):
                 seen.add(n.path)
                 order.append(n.path)
     both_disabled = 0
-    unref_groups = {"proven": [], "new": []}
+    unref_groups: Dict[str, List[str]] = {"proven": [], "new": []}
     for path in order:
         if path == "/__symbols__" or path.startswith("/__symbols__/"):
             continue
@@ -522,7 +603,7 @@ def dt_section(rep, P, N, results):
                     "chip and partition nodes of ctnand.dtbo")
                 rep.add(path, st, "present" if a is not None else "absent",
                         "present" if b is not None else "absent", why)
-                results["dt"][path] = st
+                results.dt[path] = st
                 continue
             if is_pin_group(F, x):
                 refs = (pref if side == "proven" else nref).get(path)
@@ -541,7 +622,7 @@ def dt_section(rep, P, N, results):
                     if a is not None else "absent",
                     "present%s" % ("" if b is None or N.enabled(b) else " (disabled)")
                     if b is not None else "absent", why)
-            results["dt"][path] = st
+            results.dt[path] = st
             continue
         ea, eb = P.enabled(a), N.enabled(b)
         if not ea and not eb:
@@ -557,12 +638,12 @@ def dt_section(rep, P, N, results):
             why = "status: %s -> %s" % ("okay" if ea else "disabled", "okay" if eb else "disabled")
             rep.add(path, st, "enabled" if ea else "disabled", "enabled" if eb else "disabled",
                     why + ("; NAND controller enabled by ctnand.dtbo" if nand else ""))
-            results["dt"][path] = st
+            results.dt[path] = st
             continue
         if not diffs:
             rep.add(path, PASS, "%d properties" % len(ra), "identical",
                     "compatible %s" % ra["compatible"] if "compatible" in ra else "")
-            results["dt"][path] = PASS
+            results.dt[path] = PASS
             continue
         sts, notes, pv, nv = [], [], [], []
         for k in diffs:
@@ -581,7 +662,7 @@ def dt_section(rep, P, N, results):
                      "pin groups of the BSP overlay) -> mainline sunxi_nand with "
                      "ctnand.dtbo's pin groups, chip and partitions"]
         rep.add(path, st, "\n".join(pv), "\n".join(nv), "; ".join(notes))
-        results["dt"][path] = st
+        results.dt[path] = st
     rep.add("%d nodes disabled in both DTs" % both_disabled, PASS, "disabled", "disabled",
             "not compared further: no driver binds to them in either system")
     for side in ("proven", "new"):
@@ -600,12 +681,11 @@ def dt_section(rep, P, N, results):
                 "Armbian builds DTBs with -@, Debian without. Only overlay "
                 "application uses it; ctnand.dtbo uses target-path, and the new "
                 "kernel has CONFIG_OF_OVERLAY off")
-    results["unref_groups"] = unref_groups
 
 
-def pinmux_section(rep, P, N):
+def pinmux_section(rep: Report, P: FDT, N: FDT) -> None:
     rep.section(
-        "2. NAND pin multiplexing (port C)",
+        "pinmux", "2. NAND pin multiplexing (port C)",
         "Function per pin. Proven DT = the BSP overlay's pin groups (applied by "
         "the pinctrl core before the BSP driver probes); BSP driver = what "
         "`NAND_PIORequest()` wrote on top (0x22222222 to PC_CFG0 0x01c20848 and "
@@ -615,7 +695,7 @@ def pinmux_section(rep, P, N):
         "as they are. Function `nand0` is mux 2 on every port C pin "
         "(pinctrl-sun4i-a10.c).")
 
-    def dt_funcs(F):
+    def dt_funcs(F: FDT) -> Dict[int, Tuple[str, str]]:
         out = {}
         nfc = F.get(NFC)
         for prop, tgt in references(F, nfc):
@@ -676,9 +756,10 @@ def pinmux_section(rep, P, N):
 # ---------------------------------------------------------------------------
 # 3. Drivers for every enabled DT node
 
-def driver_section(rep, P, N, KP, KN, results):
+def driver_section(rep: Report, P: FDT, N: FDT, KP: Kernel, KN: Kernel,
+                   results: Results) -> None:
     rep.section(
-        "3. Drivers for the enabled DT nodes",
+        "driver", "3. Drivers for the enabled DT nodes",
         "For every enabled node with a compatible: the driver each kernel has "
         "for it. Built-in drivers are found as `of_device_id` entries in the "
         "decompressed kernel image (and in modules.builtin.modinfo where the "
@@ -720,24 +801,30 @@ def driver_section(rep, P, N, KP, KN, results):
         else:
             st, note = DRIFT, ""
         comp = ", ".join(cb or ca)
-        rep.add("%s (%s)" % (path, comp), st, fmt_provider(pp), fmt_provider(pn), note)
-        results["drv"][path] = (st, pp, pn)
+        rep.add("%s (%s)" % (path, comp), st, fmt_provider(pp), fmt_provider(pn), note,
+                key=path)
+        results.drv[path] = (st, pp, pn)
 
 
 # ---------------------------------------------------------------------------
 # 4. Kernel configuration
 
-def kconfig_section(rep, KP, KN, KP_alt, results):
+# The kernel the boards ran last; the downloadable 6.18.35 stands in for it.
+LAST_PROVEN_KVER = "6.18.38-current-sunxi"
+
+
+def kconfig_section(rep: Report, KP: Kernel, KN: Kernel, KP_alt: Optional[Kernel],
+                    results: Results) -> None:
     rep.section(
-        "4. Kernel configuration per peripheral",
+        "kconfig", "4. Kernel configuration per peripheral",
         "y = built in, m = module, n = off, - = symbol does not exist in that "
         "kernel. Proven: %s; new: %s." % (KP.kver, KN.kver))
     for title, group, syms in KCONFIG:
         for sym in syms:
             p, n = tristate(KP.config, sym), tristate(KN.config, sym)
             st, note = kconfig_status(sym, group, p if p != "-" else "n", n if n != "-" else "n")
-            rep.add("%s: CONFIG_%s" % (title, sym), st, p, n, note)
-            results["kconfig"].setdefault(group, []).append(st)
+            rep.add("%s: CONFIG_%s" % (title, sym), st, p, n, note, key="CONFIG_" + sym)
+            results.kconfig.setdefault(group, []).append(st)
     if KP_alt is not None:
         a, b = KP_alt.config, KP.config
         keys = sorted(set(a) | set(b))
@@ -747,6 +834,13 @@ def kconfig_section(rep, KP, KN, KP_alt, results):
         rep.add("config %s -> %s" % (KP_alt.kver, KP.kver), st, KP_alt.kver, KP.kver,
                 "the two proven kernels differ only in: %s (an AC300 PHY is not "
                 "on this board)" % "; ".join(delta) if delta else "identical")
+    elif KP.kver != LAST_PROVEN_KVER:
+        rep.add("config %s -> %s" % (KP.kver, LAST_PROVEN_KVER), SKIP, KP.kver, "not given",
+                "the kernel package of %s is no longer served by Armbian and no "
+                "local copy was given (fetch-inputs.sh, ARMBIAN_6_18_38_IMAGE_DEB): "
+                "this run compares against %s. Recorded result with the package: "
+                "the two configs differ only in AC300_PHY"
+                % (LAST_PROVEN_KVER, KP.kver))
 
 
 # ---------------------------------------------------------------------------
@@ -775,18 +869,19 @@ MOST_DIRS = [
 UBIFS_HIDDEN = ["deflate", "zlib", "lzo"]
 
 
-def most_includes(kernel, name):
+def most_includes(kernel: Kernel, name: str) -> bool:
     m = kernel.modules.get(name)
     if m is None:
         return False
-    rel = m["path"]
+    rel = m.path
     rel = rel[len("kernel/"):] if rel.startswith("kernel/") else rel
     return any(rel.startswith(d) for d in MOST_DIRS)
 
 
-def initramfs_section(rep, P, N, KP, KN, results):
+def initramfs_section(rep: Report, N: FDT, KP: Kernel, KN: Kernel,
+                      results: Results) -> None:
     rep.section(
-        "5. initramfs (Debian initramfs-tools 0.148.4)",
+        "initramfs", "5. initramfs (Debian initramfs-tools 0.148.4)",
         "What the new kernel needs before the root filesystem is mounted. The "
         "root is UBIFS on UBI on mlcguard's MTD `rootfs` on raw NAND, so the "
         "NAND controller, its DT suppliers, the partition parser, UBI, UBIFS "
@@ -797,7 +892,11 @@ def initramfs_section(rep, P, N, KP, KN, results):
         "/etc/initramfs-tools/modules is also loaded at boot; `ubi` must not "
         "be loaded that way (see README.md).")
     # DT supplier closure of the NAND controller
-    sup_nodes, todo = [], [N.get(NFC)]
+    nfc = N.get(NFC)
+    if nfc is None:
+        raise InputError("%s: no %s" % (N.path, NFC))
+    sup_nodes: List[Node] = []
+    todo = [nfc]
     while todo:
         n = todo.pop(0)
         for prop, t in references(N, n):
@@ -809,8 +908,8 @@ def initramfs_section(rep, P, N, KP, KN, results):
             if node is not None and node.path != "/" and node not in sup_nodes:
                 sup_nodes.append(node)
                 todo.append(node)
-    needed = []  # (module, why)
-    p = provider(KN, N.compatible(N.get(NFC)))
+    needed: List[Tuple[str, str]] = []  # (module, why)
+    p = provider(KN, N.compatible(nfc))
     needed.append((p[1] if p and p[0] == "module" else "(built-in)", "driver of %s (%s)"
                    % (NFC, fmt_provider(p))))
     for node in sup_nodes:
@@ -904,8 +1003,9 @@ def initramfs_section(rep, P, N, KP, KN, results):
             pcol = "%s (not on the proven root path: BSP sunxi_nand.ko -> loop -> ext4)" % pk
         else:
             pcol = pk or "-"
-        rep.add("%s (%s)" % (m, why), st, pcol, "%s; %s" % (kind or "missing", inc), note)
-        results["initramfs"].append((m, st, kind, most, dep, why))
+        rep.add("%s (%s)" % (m, why), st, pcol, "%s; %s" % (kind or "missing", inc), note,
+                key=m)
+        results.initramfs.append((m, st))
     # late stage: WiFi and ethernet come from the root file system
     late = []
     for path in ("/soc/mmc@1c12000", WIFI, "/soc/ethernet@1c50000"):
@@ -922,7 +1022,6 @@ def initramfs_section(rep, P, N, KP, KN, results):
     rep.add("late stage: WiFi + ethernet modules", PASS, "", ", ".join(mods),
             "not needed in the initramfs; udev loads them from the root file "
             "system by their of:/sdio:/mdio: aliases (pwrseq_simple is built in)")
-    results["late"] = mods
 
 
 # ---------------------------------------------------------------------------
@@ -946,22 +1045,24 @@ PROVEN_FW = {
 PROVEN_FW_LISTING = ["brcmfmac43362-sdio.bin", "brcmfmac43362-sdio.txt"]
 
 
-def fw_version(data):
+def fw_version(data: bytes) -> Tuple[str, str]:
     m = re.search(rb"(43362[0-9a-z]*-[\x21-\x7e]*) Version: ([0-9.]+)", data)
     return (m.group(2).decode(), m.group(1).decode()) if m else ("?", "?")
 
 
-def nvram_params(data):
-    lines = [l.strip().replace("\r", "") for l in data.decode("latin-1").split("\n")]
-    params = sorted(l for l in lines if l and not l.startswith("#"))
-    mac = [l.split("=", 1)[1] for l in params if l.startswith("macaddr=")]
-    rest = [l for l in params if not l.startswith("macaddr=")]
+def nvram_params(data: bytes) -> Tuple[str, int, Optional[str]]:
+    """(sha256 of the sorted parameters without macaddr, their number, macaddr)"""
+    lines = [x.strip().replace("\r", "") for x in data.decode("latin-1").split("\n")]
+    params = sorted(x for x in lines if x and not x.startswith("#"))
+    mac = [x.split("=", 1)[1] for x in params if x.startswith("macaddr=")]
+    rest = [x for x in params if not x.startswith("macaddr=")]
     return hashlib.sha256("\n".join(rest).encode()).hexdigest(), len(rest), (mac[0] if mac else None)
 
 
-def firmware_section(rep, P, N, fw_new, fw_proven, results):
+def firmware_section(rep: Report, P: FDT, N: FDT, fw_new: str,
+                     fw_proven: Optional[str]) -> None:
     rep.section(
-        "6. WiFi firmware (BCM43362 on the AP6210)",
+        "firmware", "6. WiFi firmware (BCM43362 on the AP6210)",
         "brcmfmac (6.12 and 6.18 alike) asks for `brcm/brcmfmac43362-sdio.<board>.<ext>` "
         "first and falls back to `brcm/brcmfmac43362-sdio.<ext>`; `<board>` is the "
         "first root compatible (`brcm,board-type` is not set). The .clm_blob is "
@@ -971,7 +1072,7 @@ def firmware_section(rep, P, N, fw_new, fw_proven, results):
             "requested: brcm/brcmfmac43362-sdio.%s.{bin,txt,clm_blob}, then "
             "brcm/brcmfmac43362-sdio.{bin,txt,clm_blob}" % bn)
     if fw_proven:
-        listing = open(os.path.join(fw_proven, "brcm-43362-listing.txt")).read().split()
+        listing = read_text(os.path.join(fw_proven, "brcm-43362-listing.txt")).split()
         ok = listing == PROVEN_FW_LISTING and all(
             sha256(os.path.join(fw_proven, "brcm", k)) == v["sha256"] for k, v in PROVEN_FW.items())
         rep.add("proven firmware files", PASS if ok else RISK, ", ".join(listing),
@@ -980,8 +1081,12 @@ def firmware_section(rep, P, N, fw_new, fw_proven, results):
         src = "read from the proven rootfs"
     else:
         src = "recorded from the proven rootfs (run fetch-inputs.sh proven-rootfs to re-read)"
+        rep.add("proven firmware files", SKIP, ", ".join(PROVEN_FW_LISTING), "",
+                "the proven rootfs image is a local-only input and was not given "
+                "(fetch-inputs.sh, PROVEN_ROOTFS): the proven firmware is taken from "
+                "its recorded size, version and sha256 instead of being re-read")
 
-    def resolve(base, name):
+    def resolve(base: str, name: str) -> Optional[Dict[str, object]]:
         p = os.path.join(base, "brcm", name)
         if not os.path.lexists(p):
             return None
@@ -1013,8 +1118,9 @@ def firmware_section(rep, P, N, fw_new, fw_proven, results):
                 "linux-firmware). Expected to work (it is the upstream firmware for "
                 "this chip), but unproven on these boards. Fallback: install the "
                 "proven file as brcm/brcmfmac43362-sdio.%s.bin, which brcmfmac tries "
-                "first" % bn)
-        results["fw_bin"] = (pb, nb, ver)
+                "first" % bn,
+                key="brcmfmac43362-sdio.bin",
+                facts=(str(pb["sha256"]), str(nb["sha256"]), str(nb["link"] or "")))
     # NVRAM
     board_txt = "brcmfmac43362-sdio.%s.txt" % bn
     nt = resolve(fw_new, board_txt)
@@ -1069,14 +1175,14 @@ PERIPHERALS = [
 ]
 
 
-def summary_section(rep, P, N, results):
+def summary_section(rep: Report, P: FDT, N: FDT, results: Results) -> None:
     rep.section(
-        "0. Summary per peripheral",
+        SUMMARY, "0. Summary per peripheral",
         "Worst status of each peripheral's DT nodes (with their pin groups, "
         "supplies, power sequence and PHY), drivers and kernel options; the "
         "detailed rows follow.")
     for title, roots, groups, nand in PERIPHERALS:
-        nodes = set()
+        nodes: Set[str] = set()
         for r in roots:
             for F in (P, N):
                 n = F.get(r)
@@ -1090,17 +1196,17 @@ def summary_section(rep, P, N, results):
                             nodes.add(t.path)
                             for y in F.walk(t):
                                 nodes.add(y.path)
-        dt = worst([results["dt"].get(p, PASS) for p in nodes])
-        drv = worst([results["drv"][p][0] for p in nodes if p in results["drv"]])
-        kc = worst([s for g in groups for s in results["kconfig"].get(g, [])])
+        dt = worst([results.dt.get(p, PASS) for p in nodes])
+        drv = worst([results.drv[p][0] for p in nodes if p in results.drv])
+        kc = worst([s for g in groups for s in results.kconfig.get(g, [])])
         parts = ["DT %s" % dt, "driver %s" % drv, "config %s" % kc]
         extra = []
         if title.startswith("WiFi"):
-            fw = results.get("fw_status", PASS)
+            fw = results.fw_status
             parts.append("firmware %s" % fw)
             extra.append(fw)
         if nand or title.startswith("Watchdog"):
-            ini = [st for m, st, *_ in results["initramfs"]
+            ini = [st for m, st in results.initramfs
                    if (nand and m != "sunxi_wdt") or (not nand and m == "sunxi_wdt")]
             ist = worst(ini)
             parts.append("initramfs %s" % ist)
@@ -1108,8 +1214,8 @@ def summary_section(rep, P, N, results):
         st = worst([dt, drv, kc] + extra)
         drvs = []
         for p in roots:
-            if p in results["drv"]:
-                _s, pp, pn = results["drv"][p]
+            if p in results.drv:
+                _s, pp, pn = results.drv[p]
                 drvs.append((fmt_provider(pp), fmt_provider(pn)))
         rep.add(title, st, "; ".join(d[0] for d in drvs), "; ".join(d[1] for d in drvs),
                 ", ".join(parts))
@@ -1117,96 +1223,202 @@ def summary_section(rep, P, N, results):
 
 # ---------------------------------------------------------------------------
 
-def check_repo_pins(fetch_sh, fetch_inputs_sh):
-    def pins(path, names):
+def check_repo_pins(fetch_sh: str, fetch_inputs_sh: str) -> None:
+    """fetch.sh (make check) and fetch-inputs.sh must pin the same Debian
+    package, so that both tests look at the same DTB."""
+    def pins(path: str, names: Set[str]) -> Dict[str, str]:
         vals = {}
-        with open(path) as f:
-            for line in f:
-                m = re.match(r"^([A-Z0-9_]+)=(\S+)$", line.strip())
-                if m and m.group(1) in names:
-                    vals[m.group(1)] = m.group(2)
+        for line in read_text(path).split("\n"):
+            m = re.match(r"^([A-Z0-9_]+)=(\S+)$", line.strip())
+            if m and m.group(1) in names:
+                vals[m.group(1)] = m.group(2)
         return vals
     a = pins(fetch_sh, {"DEB_KVER", "DEB_SHA256", "DTB_SHA256"})
     b = pins(fetch_inputs_sh, {"DEB_KVER", "DEB_SHA256", "DEB_DTB_SHA256"})
-    b["DTB_SHA256"] = b.pop("DEB_DTB_SHA256", None)
-    return a == b, a, b
+    if "DEB_DTB_SHA256" in b:
+        b["DTB_SHA256"] = b.pop("DEB_DTB_SHA256")
+    if a != b:
+        raise InputError("fetch-inputs.sh and fetch.sh pin different Debian packages:\n"
+                         "  %s: %s\n  %s: %s" % (fetch_sh, a, fetch_inputs_sh, b))
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--proven-dtb", required=True)
-    ap.add_argument("--new-dtb", required=True)
-    ap.add_argument("--proven-kernel", required=True, help="cache dir of the proven kernel")
-    ap.add_argument("--proven-kernel-alt", help="the other proven kernel, for the config delta")
-    ap.add_argument("--new-kernel", required=True)
-    ap.add_argument("--fw-new", required=True)
-    ap.add_argument("--fw-proven")
-    ap.add_argument("--armbian-dtb", help="the Armbian DTB the proven DTB was merged from")
-    ap.add_argument("--armbian-dtb-6-18-38",
-                    help="the Armbian DTB of 6.18.38, read from the proven rootfs")
-    ap.add_argument("--inputs", default="", help="text block describing the inputs")
-    ap.add_argument("--fetch-sh", required=True)
-    ap.add_argument("--fetch-inputs-sh", required=True)
-    ap.add_argument("--out", required=True)
-    args = ap.parse_args()
-
-    ok, a, b = check_repo_pins(args.fetch_sh, args.fetch_inputs_sh)
-    if not ok:
-        print("FATAL fetch-inputs.sh and fetch.sh pin different Debian packages:\n  %s\n  %s"
-              % (a, b), file=sys.stderr)
-        return 2
-
+def build_report(args: argparse.Namespace) -> Report:
     P, N = FDT(args.proven_dtb), FDT(args.new_dtb)
     KP = Kernel("proven", args.proven_kernel)
     KP_alt = Kernel("proven-alt", args.proven_kernel_alt) if args.proven_kernel_alt else None
     KN = Kernel("new", args.new_kernel)
-    results = {"dt": {}, "drv": {}, "kconfig": {}, "initramfs": []}
+    results = Results()
 
     rep = Report()
     dt_section(rep, P, N, results)
+    item = "Armbian DTB of 6.18.38 (proven rootfs) vs. 26.5.1"
     if args.armbian_dtb_6_18_38:
+        if not args.armbian_dtb:
+            raise InputError("--armbian-dtb-6-18-38 needs --armbian-dtb")
         a, b = sha256(args.armbian_dtb), sha256(args.armbian_dtb_6_18_38)
-        rep.add("Armbian DTB of 6.18.38 (proven rootfs) vs. 26.5.1", PASS if a == b else RISK,
+        rep.add(item, PASS if a == b else RISK,
                 "26.5.1: sha256 %s..." % a[:12], "26.8.0-trunk.5: sha256 %s..." % b[:12],
                 "byte-identical: the proven DTB above is also what the 6.18.38 boots "
                 "used (ctnand-write-boot merged the same BSP overlay onto it)"
                 if a == b else "the 6.18.38 boots used a different base DTB; "
                 "compare it too (PROVEN_DTB)")
+    else:
+        rep.add(item, SKIP, "", "",
+                "the proven rootfs image is a local-only input and was not given "
+                "(fetch-inputs.sh, PROVEN_ROOTFS): the DTB that 6.18.38 booted is "
+                "not re-read. Recorded result with the image: byte-identical to "
+                "the 26.5.1 DTB the proven DTB is rebuilt from")
     pinmux_section(rep, P, N)
     driver_section(rep, P, N, KP, KN, results)
     kconfig_section(rep, KP, KN, KP_alt, results)
-    initramfs_section(rep, P, N, KP, KN, results)
-    firmware_section(rep, P, N, args.fw_new, args.fw_proven, results)
-    results["fw_status"] = worst(r["status"] for r in rep.sections[-1]["rows"])
+    initramfs_section(rep, N, KP, KN, results)
+    firmware_section(rep, P, N, args.fw_new, args.fw_proven)
+    results.fw_status = worst(r.status for r in rep.sections[-1].rows if r.status != SKIP)
     body = rep.sections
     rep.sections = []
     summary_section(rep, P, N, results)
     rep.sections += body
+    return rep
 
-    counts = rep.counts()
-    risks = [(t, r) for t, r in rep.rows() if r["status"] == RISK]
+
+def risk_label(v: risks.Verdict) -> str:
+    if v.entry is None:
+        return "NEW"
+    return "%s, %s" % (v.entry.id, v.state)
+
+
+def markdown_header(rep: Report, inputs: str, gate: Optional[risks.Gate],
+                    accepted_name: str) -> str:
+    found = list(rep.rows(RISK))
     header = ("<!-- SPDX-License-Identifier: GPL-2.0-or-later -->\n"
               "# Equivalence report: proven Armbian system vs. new Debian system\n\n"
               "Generated by `make equivalence` (test/equivalence/equivalence.py); "
               "do not edit. Conclusions and the image checklist are in README.md.\n\n"
-              "```\n%s```\n\n**Result: %s**\n\n"
-              % (args.inputs, ", ".join("%d %s" % (counts[k], k) for k in RANK)))
-    if risks:
+              "```\n%s```\n\n**Result: %s**\n\n" % (inputs, rep.result_line()))
+    if found:
+        labels = ["[%s] " % risk_label(v) for v in gate.verdicts] if gate else [""] * len(found)
         header += "REGRESSION-RISK items:\n\n" + "".join(
-            "- %s: %s\n" % (r["item"], short(r["note"], 200)) for _t, r in risks
-            if not _t.startswith("0."))
+            "- %s%s: %s\n" % (label, r.item, short(r.note, 200))
+            for label, r in zip(labels, found))
+    if gate:
+        header += "\nAccepted-risk gate (`%s`): %s\n" % (
+            accepted_name,
+            "**passed**, every REGRESSION-RISK is accepted with its current fingerprint"
+            if gate.ok else "**FAILED**, %s" % ", ".join(
+                "%s is %s" % (v.found.key, v.state) for v in gate.failed))
+    skipped = list(rep.rows(SKIP))
+    if skipped:
+        header += "\nSKIP (optional local-only input not given):\n\n" + "".join(
+            "- %s: %s\n" % (r.item, short(r.note, 200)) for r in skipped)
+    return header
+
+
+def gate_report(rep: Report, gate: Optional[risks.Gate],
+                accepted_name: str) -> Tuple[List[str], List[str]]:
+    """(lines for stdout, lines for stderr) below the result line."""
+    out: List[str] = []
+    err: List[str] = []
+    found = list(rep.rows(RISK))
+    if gate is None:
+        out += ["REGRESSION-RISK  %s" % r.key for r in found]
+        if found:
+            err.append("gate: FAILED: %d REGRESSION-RISK and no accepted-risks file"
+                       % len(found))
+    else:
+        for v in gate.verdicts:
+            f = v.found
+            if v.state == "accepted" and v.entry:
+                out.append("REGRESSION-RISK  accepted as %s  %s" % (v.entry.id, f.key))
+                continue
+            err.append("REGRESSION-RISK  %s  %s" % (risk_label(v).replace(", ", " "), f.key))
+            err += ["    item:    %s" % f.item,
+                    "    proven:  %s" % f.proven.replace("\n", "; "),
+                    "    new:     %s" % f.new.replace("\n", "; "),
+                    "    note:    %s" % f.note]
+            if v.entry is None:
+                err.append("    not in %s. If the review (README.md, \"Accepting or "
+                           "reviewing a risk\") accepts it, add:" % accepted_name)
+                err += ["        " + line for line in risks.stanza(f).splitlines()]
+            else:
+                err.append("    [%s] in %s accepted fingerprint %s, it is %s now: the "
+                           "difference itself changed. Review it again; if it is still "
+                           "acceptable, update the fingerprint"
+                           % (v.entry.id, accepted_name, v.entry.fingerprint, f.fingerprint))
+        for a in gate.stale:
+            out.append("STALE  [%s] %s: accepted, but the test does not find it any more; "
+                       "remove the entry from %s" % (a.id, a.risk, accepted_name))
+    out += ["SKIP  %s: %s" % (r.item, r.note) for r in rep.rows(SKIP)]
+    if gate is not None:
+        n = len(gate.verdicts)
+        bad = gate.failed
+        if bad:
+            err.append("gate: FAILED: %d REGRESSION-RISK, %d accepted, %d new, %d changed (%s)"
+                       % (n, n - len(bad), sum(v.state == "NEW" for v in bad),
+                          sum(v.state == "CHANGED" for v in bad), accepted_name))
+        else:
+            out.append("gate: OK: %d REGRESSION-RISK, all accepted in %s"
+                       % (n, accepted_name))
+    return out, err
+
+
+def parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(
+        description="Compare the proven Armbian system with the new Debian system; "
+                    "normally run by equivalence.sh (make equivalence).",
+        epilog="Exit status: 0 no REGRESSION-RISK or all accepted, 1 a new or "
+               "changed REGRESSION-RISK, 2 could not run.")
+    ap.add_argument("--proven-dtb", required=True, help="merged proven DTB")
+    ap.add_argument("--new-dtb", required=True, help="merged new DTB")
+    ap.add_argument("--proven-kernel", required=True, help="cache dir of the proven kernel")
+    ap.add_argument("--proven-kernel-alt", help="the other proven kernel, for the config delta")
+    ap.add_argument("--new-kernel", required=True, help="cache dir of the new kernel")
+    ap.add_argument("--fw-new", required=True, help="firmware tree of firmware-brcm80211")
+    ap.add_argument("--fw-proven", help="BCM43362 files read from the proven rootfs")
+    ap.add_argument("--armbian-dtb", help="the Armbian DTB the proven DTB was merged from")
+    ap.add_argument("--armbian-dtb-6-18-38",
+                    help="the Armbian DTB of 6.18.38, read from the proven rootfs")
+    ap.add_argument("--inputs", default="", help="text block describing the inputs")
+    ap.add_argument("--fetch-sh", required=True, help="../../fetch.sh (pin check)")
+    ap.add_argument("--fetch-inputs-sh", required=True, help="fetch-inputs.sh (pin check)")
+    ap.add_argument("--accepted-risks", metavar="FILE",
+                    help="accepted-risks.ini; without it every REGRESSION-RISK fails")
+    ap.add_argument("--out", required=True, help="directory for report.md and report.txt")
+    return ap.parse_args(argv)
+
+
+def run(args: argparse.Namespace) -> int:
+    check_repo_pins(args.fetch_sh, args.fetch_inputs_sh)
+    accepted = risks.load(args.accepted_risks) if args.accepted_risks else None
+    accepted_name = os.path.basename(args.accepted_risks or "")
+
+    rep = build_report(args)
+    found = [r.as_risk() for r in rep.rows(RISK)]
+    gate = risks.evaluate(found, accepted) if accepted is not None else None
+
     os.makedirs(args.out, exist_ok=True)
     with open(os.path.join(args.out, "report.md"), "w") as f:
-        f.write(rep.markdown(header))
+        f.write(rep.markdown(markdown_header(rep, args.inputs, gate, accepted_name)))
     text = rep.text()
     with open(os.path.join(args.out, "report.txt"), "w") as f:
         f.write(args.inputs + text)
+    out, err = gate_report(rep, gate, accepted_name)
     sys.stdout.write(text)
-    print("\n%s" % ", ".join("%d %s" % (counts[k], k) for k in RANK))
-    for _t, r in risks:
-        if not _t.startswith("0."):
-            print("REGRESSION-RISK  %s" % r["item"])
-    return 1 if risks else 0
+    print("\n" + rep.result_line())
+    if out:
+        print("\n".join(out))
+    sys.stdout.flush()
+    if err:
+        print("\n".join(err), file=sys.stderr)
+    return 1 if err else 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_args(argv)
+    try:
+        return run(args)
+    except (InputError, FdtError, risks.RisksFileError, OSError) as e:
+        print("FATAL %s" % e, file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
