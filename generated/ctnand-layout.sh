@@ -71,10 +71,11 @@ CTNAND_PART_ROOTFS_RAW_OFFSET=0x7800000
 CTNAND_PART_ROOTFS_RAW_SIZE=0x1f8000000
 CTNAND_PART_ROOTFS_RAW_READ_ONLY=0
 
-# mlcguard module parameters (lower=, name=, pool_blocks=)
+# mlcguard module parameters (lower=, name=, pool_blocks=, unit_pages=)
 CTNAND_MLCGUARD_LOWER="rootfs-raw"
 CTNAND_MLCGUARD_NAME="rootfs"
 CTNAND_MLCGUARD_POOL_BLOCKS=128
+CTNAND_MLCGUARD_UNIT_PAGES=2
 
 # mlcguard backup pool (first pool_blocks blocks of the lower partition)
 CTNAND_POOL_FIRST_BLOCK=60
@@ -86,6 +87,7 @@ CTNAND_POOL_SIZE=0x10000000
 # UBI region: MTD exposed by mlcguard in Linux, partition in U-Boot
 CTNAND_UBI_MTD="rootfs"
 CTNAND_UBI_VOLUME="rootfs"
+CTNAND_UBI_MIN_IO=16384
 CTNAND_UBI_FIRST_BLOCK=188
 CTNAND_UBI_LAST_BLOCK=4091
 CTNAND_UBI_BLOCKS=3904

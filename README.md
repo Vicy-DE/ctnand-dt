@@ -63,7 +63,7 @@ Erase blocks are 2 MiB; block ranges are inclusive. The tables are copied from
 | 60-4091 | 0x7800000 | 8064 MiB | `rootfs-raw` | rw | split: `rootfs-pool` + `rootfs` | mlcguard pool + UBI (next table) |
 | 4092-4095 | 0x1ff800000 | 8 MiB | none | - | none | on-flash bad-block table (main + mirror), no partition |
 
-Inside `rootfs-raw` (mlcguard `lower=rootfs-raw`, `pool_blocks=128`):
+Inside `rootfs-raw` (mlcguard `lower=rootfs-raw`, `pool_blocks=128`, `unit_pages=2`: UBI's minimum I/O unit is 16384 bytes):
 
 | Blocks | Offset | Offset in `rootfs-raw` | Size | PEBs | Linux | U-Boot | Content |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -78,6 +78,16 @@ Why it looks like this:
   `rootfs`, which UBI accepts. Linux therefore sees one partition; U-Boot has
   no mlcguard and gets the same bytes as two partitions (`rootfs-pool` and
   `rootfs`), so that it can attach UBI exactly where the UBI region starts.
+- **`unit_pages=2`: UBI's minimum I/O unit is two flash pages (16384 bytes).**
+  Measured on the chip on 2026-12-12: its pages come in couples (2j, 2j+1),
+  the two halves of one word line, and the first page of an upper couple
+  cannot be read until the second one is programmed. `mlcguard` therefore
+  programs couples as a whole and reports the couple as the page size of
+  `rootfs`; UBI's VID header is at 16384 and LEB data starts at 32768.
+  **U-Boot sees 8192-byte pages on its `rootfs` partition and so expects the
+  VID header at 8192: it can attach this UBI only once it uses the same
+  minimum I/O unit** (`CTNAND_UBI_MIN_IO` in `generated/ctnand-layout.sh`).
+  Until then its `ubi part rootfs` fails and it boots the FIT slots.
 - **The last four blocks are in no partition.** The NAND core keeps the
   on-flash bad-block table there and looks for it there whatever the
   partitions say. A partition covering them would hand the table to UBI.

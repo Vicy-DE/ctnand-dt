@@ -86,10 +86,11 @@
   ],
 
   "mlcguard": {
-    "_about": "mlcguard binds to partition <lower>, keeps its first <pool_blocks> blocks as backup pool and exposes the rest as MTD <name>; UBI attaches to <name>.",
+    "_about": "mlcguard binds to partition <lower>, keeps its first <pool_blocks> blocks as backup pool and exposes the rest as MTD <name>; UBI attaches to <name>. unit_pages: flash pages per write unit; the chip's pages come in couples (the two halves of a word line, measured 2026-12-12) that are programmed together, so the page size of <name>, UBI's minimum I/O unit, is unit_pages * page_size. pool_blocks and unit_pages are format-time constants.",
     "lower": "rootfs-raw",
     "name": "rootfs",
     "pool_blocks": 128,
+    "unit_pages": 2,
     "pool": {
       "first_block": 60, "last_block": 187,
       "offset": "0x7800000", "size": "0x10000000"

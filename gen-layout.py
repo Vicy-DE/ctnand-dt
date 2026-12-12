@@ -120,6 +120,7 @@ class Layout:
     ubi: Region                      # UBI region: mlcguard's MTD in Linux, a partition in U-Boot
     bbt: Region
     pool_blocks: int
+    unit_pages: int                  # flash pages per mlcguard write unit = UBI's min. I/O unit
     ubi_volume: str
     mtdids_dev: str
     mtd_id: str
@@ -407,10 +408,10 @@ def _parse_bbt(o: Obj, chip: Chip, parts: Sequence[Region], errors: list[str]) -
 
 
 def _parse_mlcguard(o: Obj, chip: Chip, parts: Sequence[Region],
-                    errors: list[str]) -> tuple[Region, Region, Region, int, str]:
+                    errors: list[str]) -> tuple[Region, Region, Region, int, int, str]:
     """mlcguard: the pool is the start of <lower>, the UBI region is the rest.
 
-    Returns (lower, pool, ubi, pool_blocks, ubi_volume). The pool region is
+    Returns (lower, pool, ubi, pool_blocks, unit_pages, ubi_volume). The pool region is
     returned without a name; U-Boot's name for it comes from the "uboot" object.
     """
     bs = chip.block_size
@@ -425,6 +426,15 @@ def _parse_mlcguard(o: Obj, chip: Chip, parts: Sequence[Region],
     if not 0 < pool_blocks < lower.blocks:
         errors.append(f"mlcguard: pool_blocks {pool_blocks} must be 1..{lower.blocks - 1} "
                       f"({lower.name} has {lower.blocks} blocks and UBI needs the rest)")
+
+    # mlcguard's write unit: the chip's pages come in couples (the two halves
+    # of a word line) that must be programmed together; mlcguard needs an
+    # even number >= 8 of units per block.
+    unit_pages = o.integer("unit_pages")
+    units = chip.pages_per_block // unit_pages if unit_pages > 0 else 0
+    if not 1 <= unit_pages <= 8 or chip.pages_per_block % unit_pages or units < 8 or units % 2:
+        errors.append(f"mlcguard: unit_pages {unit_pages} must be 1..8 and divide "
+                      f"{chip.pages_per_block} pages per block into an even number >= 8 of units")
 
     name = o.string("name")
     _check_name("mlcguard.name", name, errors)
@@ -453,7 +463,7 @@ def _parse_mlcguard(o: Obj, chip: Chip, parts: Sequence[Region],
 
     for obj in (pool_obj, ubi_obj, o):
         obj.unknown_keys(errors)
-    return lower, pool, ubi, pool_blocks, volume
+    return lower, pool, ubi, pool_blocks, unit_pages, volume
 
 
 def parse_layout(raw: object) -> Layout:
@@ -470,7 +480,7 @@ def parse_layout(raw: object) -> Layout:
                               boot_chain_read_only, errors)
     bbt = _parse_bbt(top.obj("bbt"), chip, parts, errors)
     try:
-        lower, pool, ubi, pool_blocks, volume = _parse_mlcguard(
+        lower, pool, ubi, pool_blocks, unit_pages, volume = _parse_mlcguard(
             top.obj("mlcguard"), chip, parts, errors)
     except LayoutError as e:
         # keep what was found so far: it usually explains the fatal error
@@ -501,7 +511,7 @@ def parse_layout(raw: object) -> Layout:
     return Layout(
         id=layout_id, chip=chip, ecc=ecc, partitions=parts, lower=lower,
         pool=Region(pool_name, pool.first, pool.last, chip.block_size, content=pool.content),
-        ubi=ubi, bbt=bbt, pool_blocks=pool_blocks, ubi_volume=volume,
+        ubi=ubi, bbt=bbt, pool_blocks=pool_blocks, unit_pages=unit_pages, ubi_volume=volume,
         mtdids_dev=mtdids_dev, mtd_id=mtd_id)
 
 
@@ -664,10 +674,11 @@ def render_shell(lay: Layout) -> str:
         out += region(pre, p, [f"{pre}_READ_ONLY={int(p.read_only)}"])
     out += [
         "",
-        "# mlcguard module parameters (lower=, name=, pool_blocks=)",
+        "# mlcguard module parameters (lower=, name=, pool_blocks=, unit_pages=)",
         f'CTNAND_MLCGUARD_LOWER="{lay.lower.name}"',
         f'CTNAND_MLCGUARD_NAME="{lay.ubi.name}"',
         f"CTNAND_MLCGUARD_POOL_BLOCKS={lay.pool_blocks}",
+        f"CTNAND_MLCGUARD_UNIT_PAGES={lay.unit_pages}",
         "",
         "# mlcguard backup pool (first pool_blocks blocks of the lower partition)",
         *region("CTNAND_POOL", lay.pool),
@@ -675,6 +686,7 @@ def render_shell(lay: Layout) -> str:
         "# UBI region: MTD exposed by mlcguard in Linux, partition in U-Boot",
         f'CTNAND_UBI_MTD="{lay.ubi.name}"',
         f'CTNAND_UBI_VOLUME="{lay.ubi_volume}"',
+        f"CTNAND_UBI_MIN_IO={lay.unit_pages * lay.chip.page_size}",
         *region("CTNAND_UBI", lay.ubi,
                 [f"CTNAND_UBI_OFFSET_IN_LOWER={lay.ubi.offset - lay.lower.offset:#x}"]),
         "",
@@ -729,7 +741,8 @@ def render_markdown(lay: Layout) -> str:
             "on-flash bad-block table (main + mirror), no partition"),
         "",
         f"Inside `{lay.lower.name}` (mlcguard `lower={lay.lower.name}`, "
-        f"`pool_blocks={lay.pool_blocks}`):",
+        f"`pool_blocks={lay.pool_blocks}`, `unit_pages={lay.unit_pages}`: UBI's minimum "
+        f"I/O unit is {lay.unit_pages * lay.chip.page_size} bytes):",
         "",
         row("Blocks", "Offset", f"Offset in `{lay.lower.name}`", "Size", "PEBs", "Linux", "U-Boot",
             "Content"),

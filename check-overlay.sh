@@ -188,6 +188,10 @@ check_generator() {
 	reject pool-size     "mlcguard.pool: must be"   'd["mlcguard"]["pool_blocks"] = 127'
 	reject pool-too-big  "pool_blocks 4032 must be 1..4031" 'd["mlcguard"]["pool_blocks"] = 4032'
 	reject pool-zero     "pool_blocks 0 must be 1..4031" 'd["mlcguard"]["pool_blocks"] = 0'
+	reject unit-zero     "unit_pages 0 must be 1..8" 'd["mlcguard"]["unit_pages"] = 0'
+	reject unit-odd      "unit_pages 3 must be 1..8" 'd["mlcguard"]["unit_pages"] = 3'
+	reject unit-big      "unit_pages 16 must be 1..8" 'd["mlcguard"]["unit_pages"] = 16'
+	reject unit-missing  "unit_pages" 'del d["mlcguard"]["unit_pages"]'
 	reject lower-unknown "is not a partition"       'd["mlcguard"]["lower"] = "rootfs"'
 	reject lower-read-only "read_only must be false" 'd["partitions"][5]["read_only"] = True'
 

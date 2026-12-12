@@ -18,7 +18,7 @@ Blocks are inclusive. U-Boot marks every partition read-only.
 | 60-4091 | 0x7800000 | 8064 MiB | `rootfs-raw` | rw | split: `rootfs-pool` + `rootfs` | mlcguard pool + UBI (next table) |
 | 4092-4095 | 0x1ff800000 | 8 MiB | none | - | none | on-flash bad-block table (main + mirror), no partition |
 
-Inside `rootfs-raw` (mlcguard `lower=rootfs-raw`, `pool_blocks=128`):
+Inside `rootfs-raw` (mlcguard `lower=rootfs-raw`, `pool_blocks=128`, `unit_pages=2`: UBI's minimum I/O unit is 16384 bytes):
 
 | Blocks | Offset | Offset in `rootfs-raw` | Size | PEBs | Linux | U-Boot | Content |
 | --- | --- | --- | --- | --- | --- | --- | --- |
