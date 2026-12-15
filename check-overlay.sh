@@ -445,26 +445,29 @@ overlay_suite() {
 	expect "no regulator-settling-time-* (6.12 ignores it next to a ramp delay)" "" \
 		"$(props "$DCDC2" | tr ' ' '\n' | grep '^regulator-settling-time' | paste -sd' ' -)"
 	# axp20x_set_ramp_delay(): 1..800 -> 800, 801..1600 -> 1600, else -EINVAL
-	if [[ $ramp =~ ^[0-9]+$ ]] && ((ramp >= 1 && ramp <= 1600)); then
+	local ops lat
+	ops=$(get u "$CPU0" operating-points)
+	lat=$(get u "$CPU0" clock-latency)
+	if ! [[ $ramp =~ ^[0-9]+$ ]]; then
+		fail "no regulator-ramp-delay on dcdc2: reg 0x25 and the transition latency stay as they are"
+	elif ((ramp < 1 || ramp > 1600)); then
+		fail "axp20x rejects regulator-ramp-delay $ramp (must be 1..1600): no AXP209 regulator would register"
+	else
 		if ((ramp > 800)); then hw=1600; else hw=800; fi
 		pass "axp20x accepts $ramp uV/us (1..1600): hardware ramp $hw uV/us"
 		expect "AXP209 reg 0x25 after boot (bit 2 ramp on, bit 0 rate)" "$VDD_CPU_REG25" \
 			"$(printf '0x%02x' $((0x04 | (hw == 800))))"
-	else
-		fail "axp20x rejects regulator-ramp-delay '$ramp' (must be 1..1600): no AXP209 regulator would register"
-	fi
-	# OPP v1 table of cpu@0: max - min voltage over all OPPs, and clock-latency;
-	# cpufreq-dt's transition latency = clock-latency + ceil(dV / ramp) us.
-	local ops lat
-	ops=$(get u "$CPU0" operating-points)
-	lat=$(get u "$CPU0" clock-latency)
-	if [[ $ramp =~ ^[0-9]+$ ]] && ((ramp > 0)) && [ "$ops" != "<absent>" ] && [ "$lat" != "<absent>" ]; then
-		expect "cpuinfo_transition_latency on the board (ns)" "$VDD_CPU_LATENCY_NS" \
-			"$(awk -v r="$ramp" -v l="$lat" '{ min = $2; max = $2
-				for (i = 2; i <= NF; i += 2) { if ($i < min) min = $i; if ($i > max) max = $i }
-				printf "%d", l + int((max - min + r - 1) / r) * 1000 }' <<<"$ops")"
-	else
-		fail "$CPU0: no operating-points or clock-latency to compute the transition latency from"
+		# OPP v1 table of cpu@0: max - min voltage over all OPPs, and
+		# clock-latency; cpufreq-dt's transition latency =
+		# clock-latency + ceil(dV / ramp) us.
+		if [ "$ops" != "<absent>" ] && [ "$lat" != "<absent>" ]; then
+			expect "cpuinfo_transition_latency on the board (ns)" "$VDD_CPU_LATENCY_NS" \
+				"$(awk -v r="$ramp" -v l="$lat" '{ min = $2; max = $2
+					for (i = 2; i <= NF; i += 2) { if ($i < min) min = $i; if ($i > max) max = $i }
+					printf "%d", l + int((max - min + r - 1) / r) * 1000 }' <<<"$ops")"
+		else
+			fail "$CPU0: no operating-points or clock-latency to compute the transition latency from"
+		fi
 	fi
 
 	section "partitions $PARTS"

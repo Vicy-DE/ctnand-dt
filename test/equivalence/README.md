@@ -72,7 +72,7 @@ inputs, as in `REPORT.md`. A fresh clone with the downloadable inputs only
 | WiFi (mmc3, brcmfmac, pwrseq) | built-in `sunxi_mmc`, module `pwrseq_simple` | module `sunxi_mmc`, built-in `pwrseq_simple` | **REGRESSION-RISK** | host-wake IRQ (R1), firmware build (R3); the `pwrseq_simple` trap of HANDOFF B.10 is gone |
 | SATA | built in | modules | DRIFT | DT identical |
 | USB (OTG, EHCI/OHCI ×2, PHY) | built in (musb glue: module) | modules | DRIFT | DT identical |
-| AXP209 + regulators | built in | MFD built in, cells modules | DRIFT | DT identical (one disabled `led` node only in 6.18); `i2c-mv64xxx` and `axp20x-regulator` are modules |
+| AXP209 + regulators | built in | MFD built in, cells modules | DRIFT | DT identical (one disabled `led` node only in 6.18) except `regulator-ramp-delay` on `dcdc2` (vdd-cpu), INTENDED: ctnand.dtbo fragment@2; `i2c-mv64xxx` and `axp20x-regulator` are modules |
 | RTC | built in | built in | PASS | |
 | LEDs | built in | module | DRIFT | green LED loses Armbian's `mmc0` trigger (cosmetic) |
 | I2C | built in | module | DRIFT | `/dev/i2c-*` needs `i2c-dev`, not autoloaded |

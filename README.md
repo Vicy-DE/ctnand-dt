@@ -9,6 +9,8 @@ H27UCG8T2ATR-BC, 8 GiB MLC) usable with Debian 13's unmodified kernel (6.12,
   so the three can never disagree about where a partition starts.
 - **One device-tree overlay** (`ctnand.dtbo`) that enables the NAND controller
   and declares the partitions. Debian's DTB leaves the controller disabled.
+  The same overlay gives the CPU supply a voltage ramp delay
+  ([below](#cpu-supply-ramp-delay-fragment2)).
 
 Storage stack: stock `sunxi_nand` (BCH 40 bit/1 KiB, scrambling) → raw MTD
 partitions → `mlcguard` on `rootfs-raw` (pool of 128 blocks; the rest becomes
@@ -212,6 +214,50 @@ first and say what is wrong, rather than fail with `EACCES`.
   `rootfs-raw`, then `mlcguard`'s `rootfs`. Tools should still look MTDs up by
   name (`CTNAND_PART_*_NAME`, `/sys/class/mtd/*/name`).
 
+### CPU supply ramp delay (fragment@2)
+
+`fragment@2` sets `regulator-ramp-delay = <1000>` (µV/µs) on
+`/soc/i2c@1c2ac00/pmic@34/regulators/dcdc2`. That node is the AXP209's DCDC2,
+`vdd-cpu`, and the `cpu-supply` of `cpu@0`.
+
+**The problem it addresses.** Debian's DTB, like Armbian's, gives `vdd-cpu`
+no ramp delay. AXP209 register 0x25 therefore stays 0x00 and
+`regulator_set_voltage_time()` returns 0. When scaling up, cpufreq-dt raises
+the voltage and switches the clock with no wait between the two. On the
+bench, switching between 312 and 960 MHz (1.0 and 1.4 V) stopped the board
+after about 0.3 M transitions. 864↔960 (100 mV) ran 9.5 M transitions
+without a stop, and 912↔960 (same voltage) 17 M.
+
+**What the property does in Linux 6.12** (6.12.121, Debian's kernel):
+
+- `axp20x_set_ramp_delay()` (`drivers/regulator/axp20x-regulator.c`) is
+  called once, at regulator registration. It writes bits 2 and 0 of
+  register 0x25: bit 2 = 1 turns the DCDC2 ramp control on, and bit 0
+  selects the rate (0 = 1.6 mV/µs, 1 = 0.8 mV/µs). It picks the slowest of
+  the two rates that is at least the requested value: 1–800 gives 0.8,
+  801–1600 gives 1.6. A value above 1600 returns `-EINVAL`, which fails the
+  registration of every AXP209 regulator, so `make check` rejects it.
+  1000 gives 1.6 mV/µs, and register 0x25 reads 0x04.
+- After every voltage change, the regulator core sleeps
+  ⌈|ΔV| / 1000⌉ µs (`_regulator_set_voltage_time()`,
+  `_regulator_do_set_voltage()`): 400 µs for 1.0 → 1.4 V, against a nominal
+  hardware ramp of 250 µs (16 steps of 25 mV every 15.625 µs). The margin
+  covers the phase of the step timer, the settling of the output and the
+  tolerance of the PMIC's oscillator. With 1600 the wait would equal the
+  nominal ramp exactly.
+- No `regulator-settling-time-up-us`. 6.12 uses a settling time only when
+  no ramp delay is set, so one next to a ramp delay would be ignored
+  without a message. The margin is therefore in the ramp value.
+- The OPP core adds the same time to cpufreq-dt's transition latency
+  (`dev_pm_opp_get_max_volt_latency()`, over all OPPs: 1.0 to 1.4 V).
+  `cpuinfo_transition_latency` rises from 244144 to 644144 ns, and
+  schedutil's default `rate_limit_us` from 366 to 966.
+
+**Datasheet.** The AXP209 datasheet v1.0 (REG 25H) states the opposite
+polarity for bit 2 (0 = on). The kernel and U-Boot treat 1 as on, and U-Boot
+records the datasheet as wrong for the matching LDO3 bit. The 400 µs wait
+covers a 1.0 → 1.4 V change under either reading.
+
 ## How Linux uses it
 
 Debian's kernel has `CONFIG_OF_OVERLAY` off. The overlay must be applied
@@ -274,7 +320,7 @@ device, not `rootfs-raw`). Constants for tools: `. generated/ctnand-layout.sh`.
 - **Same overlay, U-Boot's libfdt.** `sysboot` loads the DTB from `fdtdir`,
   gives it 8 KiB of headroom (`fdt_shrink_to_minimum(fdt, 8192)`) and calls
   `fdt_overlay_apply()` for each `fdtoverlays` entry (needs
-  `CONFIG_OF_LIBFDT_OVERLAY` and `fdtoverlay_addr_r`). The overlay uses 1060 of
+  `CONFIG_OF_LIBFDT_OVERLAY` and `fdtoverlay_addr_r`). The overlay uses 1097 of
   those 8192 bytes. A failed overlay only prints a message; the kernel would
   then boot without NAND, which is why the kernel hook tests every new DTB.
 - **U-Boot's own NAND access** does not use this overlay: its control DT
@@ -384,8 +430,9 @@ What is checked:
    message, and nothing may be written for them.
 2. `dtc` builds `ctnand.dtso` without any warning and without `-@`; the result
    equals the committed `ctnand.dtbo`.
-3. Overlay structure: only `fragment@0`, `fragment@1`, `__local_fixups__`; each
-   fragment has `target-path` and nothing else; both targets exist in the DTB.
+3. Overlay structure: only `fragment@0`, `fragment@1`, `fragment@2`,
+   `__local_fixups__`; each fragment has `target-path` and nothing else; every
+   target exists as a node in the DTB.
 4. `fdtoverlay` applies it. A harness built against the libfdt of U-Boot
    2023.01 and of U-Boot 2025.04 applies it within sysboot's 8 KiB, and the
    result is identical to `fdtoverlay`'s. The U-Boot trees are only read.
@@ -393,7 +440,11 @@ What is checked:
    pin groups (exact pins, function, no extra properties; pins shared with
    base groups only if their users are disabled), chip (exact property set),
    each partition (label, `reg`, `read-only` exactly where `layout.json` says),
-   node order.
+   node order. The CPU supply `dcdc2`: `regulator-ramp-delay` = 1000, absent
+   in the stock DTB, the node is `cpu@0`'s `cpu-supply`, exact property set,
+   no settling time, a value `axp20x` accepts (1..1600). From the merged DTB,
+   the register 0x25 value the board must show (0x04) and its
+   `cpuinfo_transition_latency` (644144 ns).
 6. Coverage, read back from the merged DTB: block-aligned, starting at 0,
    contiguous, no overlap, ending where the BBT starts, partitions + BBT =
    chip size, UBI region = block 188 at 0x17800000, 0x1e8000000 bytes, 3904
@@ -403,8 +454,8 @@ What is checked:
 8. No `slc-mode` anywhere; with exactly the intended additions undone, the
    merged DTB decompiles identically to the stock DTB.
 9. `dt-validate` against the 6.12 bindings: the merged DTB
-   adds no message to those of the stock DTB, and none mentions the NAND or
-   pin nodes. The stock DTB has two pre-existing messages (`cpu@0/1
+   adds no message to those of the stock DTB, and none mentions the NAND,
+   pin or `dcdc2` nodes. The stock DTB has two pre-existing messages (`cpu@0/1
    clock-latency`).
 10. Both settings of `linux.boot_chain_read_only`: steps 2 to 9 again for the
     setting that is not committed, the comparison described in the section on
