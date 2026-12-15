@@ -224,9 +224,12 @@ first and say what is wrong, rather than fail with `EACCES`.
 no ramp delay. AXP209 register 0x25 therefore stays 0x00 and
 `regulator_set_voltage_time()` returns 0. When scaling up, cpufreq-dt raises
 the voltage and switches the clock with no wait between the two. On the
-bench, switching between 312 and 960 MHz (1.0 and 1.4 V) stopped the board
-after about 0.3 M transitions. 864↔960 (100 mV) ran 9.5 M transitions
-without a stop, and 912↔960 (same voltage) 17 M.
+bench (both cores loaded, NAND idle), a governor switching between two
+frequencies stopped the board silently whenever the voltage step was 200 mV
+or more: 312↔960 MHz (1.0↔1.4 V) after about 0.3 M transitions, 528↔960
+(300 mV) after about 0.09 M, 720↔960 (200 mV) after about 0.4 M. 864↔960
+(100 mV) ran 9.5 M transitions without a stop, and 912↔960 (same voltage)
+17.1 M. With this fragment, 312↔960 ran 2.86 M transitions without a stop.
 
 **What the property does in Linux 6.12** (6.12.121, Debian's kernel):
 
