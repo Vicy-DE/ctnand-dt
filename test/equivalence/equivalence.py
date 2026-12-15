@@ -91,6 +91,12 @@ KNOWN_PROPS = [
      "8c8e60fb86a9 (5.6, present in 6.12: bcmsdh.c routes the 43362 GPIO to "
      "the SDIO core), so it is expected to work, but it is unproven on these "
      "boards. An overlay cannot delete properties; see README.md for options"),
+    (r"^/soc/i2c@1c2ac00/pmic@34/regulators/dcdc2$", r"^regulator-ramp-delay$", INTENDED,
+     "ctnand.dtbo fragment@2: vdd-cpu ramp delay. Neither DTB has one, so "
+     "AXP209 reg 0x25 stays 0x00 and cpufreq-dt switches the clock right "
+     "after raising the voltage; the new system reproduced silent stops by "
+     "312<->960 MHz switching alone. 1000 uV/us: the AXP209 ramps at 1.6 "
+     "mV/us and the regulator core waits 400 us for 1.0 -> 1.4 V"),
 ]
 KNOWN_NODES = [
     (r"^/soc/i2c@1c2ac00/pmic@34/led$", DRIFT,

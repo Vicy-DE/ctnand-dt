@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * ctnand.dtso - raw NAND of the Cubietruck (Allwinner A20) for Debian's
- * unmodified kernel and its unmodified sun7i-a20-cubietruck.dtb.
+ * unmodified kernel and its unmodified sun7i-a20-cubietruck.dtb, plus a
+ * voltage ramp delay for the CPU supply (fragment@2).
  *
  * Build:  make    (= dtc -I dts -O dtb -o ctnand.dtbo ctnand.dtso; no -@ needed)
  *
@@ -83,6 +84,29 @@
 
 				/include/ "generated/ctnand-partitions.dtsi"
 			};
+		};
+	};
+
+	/*
+	 * vdd-cpu, the AXP209's DCDC2 (cpu-supply of cpu@0). Debian's DTB gives it
+	 * no ramp delay: AXP209 register 0x25 stays 0x00 (ramp control off) and
+	 * cpufreq-dt raises the voltage and the clock with no wait in between.
+	 *
+	 * axp20x_set_ramp_delay() programs the slowest hardware rate that is at
+	 * least this value: 1..800 -> 0.8 mV/us, 801..1600 -> 1.6 mV/us,
+	 * > 1600 -> -EINVAL, which fails the registration of every AXP209
+	 * regulator. 1000 sets 1.6 mV/us (reg 0x25 bit 2 = 1, bit 0 = 0), while
+	 * the regulator core waits |dV| / 1000 us after each change: 400 us for
+	 * 1.0 -> 1.4 V, 1.6 times the nominal 250 us ramp. 6.12 ignores
+	 * regulator-settling-time-up-us when a ramp delay is set, so the margin
+	 * is in this value. cpuinfo_transition_latency becomes
+	 * 244144 + 400000 = 644144 ns.
+	 */
+	fragment@2 {
+		target-path = "/soc/i2c@1c2ac00/pmic@34/regulators/dcdc2";
+
+		__overlay__ {
+			regulator-ramp-delay = <1000>;	/* uV/us */
 		};
 	};
 };

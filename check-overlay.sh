@@ -63,6 +63,21 @@ NFC=/soc/nand-controller@1c03000
 PIO=/soc/pinctrl@1c20800
 CHIP=$NFC/nand@0
 PARTS=$CHIP/partitions
+# vdd-cpu: the AXP209's DCDC2, cpu-supply of cpu@0 (fragment@2)
+DCDC2=/soc/i2c@1c2ac00/pmic@34/regulators/dcdc2
+CPU0=/cpus/cpu@0
+
+# fragment@2: regulator-ramp-delay of vdd-cpu, in uV/us. axp20x_set_ramp_delay()
+# (Linux 6.12) programs the slowest of the AXP209's two rates (1600, 800) that
+# is at least this value and rejects anything above 1600 with -EINVAL, which
+# fails the registration of every AXP209 regulator. The regulator core waits
+# |dV| / VDD_CPU_RAMP us after each voltage change.
+VDD_CPU_RAMP=1000
+# what the board must show with it: AXP209 register 0x25 (bit 2 ramp control
+# on, bit 0 = 0: 1.6 mV/us) and cpuinfo_transition_latency in ns
+# (clock-latency 244144 + 400 us for 1.0 -> 1.4 V)
+VDD_CPU_REG25=0x04
+VDD_CPU_LATENCY_NS=644144
 
 # linux.boot_chain of layout.json: the partitions that the switch
 # linux.boot_chain_read_only governs (README.md, "Boot-chain partitions:
@@ -304,12 +319,13 @@ overlay_suite() {
 	# -----------------------------------------------------------------------
 	section "overlay structure"
 
-	expect "top-level nodes: two fragments + local fixups only (no __fixups__, no __symbols__)" \
-		"fragment@0 fragment@1 __local_fixups__" "$(subnodes / "$dtbo")"
-	for f in fragment@0 fragment@1; do
+	expect "top-level nodes: three fragments + local fixups only (no __fixups__, no __symbols__)" \
+		"fragment@0 fragment@1 fragment@2 __local_fixups__" "$(subnodes / "$dtbo")"
+	for f in fragment@0 fragment@1 fragment@2; do
 		expect "$f: target-path only" "target-path" "$(props "/$f" "$dtbo")"
 		t=$(get s "/$f" target-path "$dtbo")
-		if fdtget "$STOCK" "$t" compatible >/dev/null 2>&1; then
+		# the node, not a property of it: dcdc2 has no compatible
+		if fdtget -p "$STOCK" "$t" >/dev/null 2>&1; then
 			pass "$f: target $t exists in the stock DTB"
 		else
 			fail "$f: target $t missing in the stock DTB"
@@ -411,6 +427,45 @@ overlay_suite() {
 		"allwinner,rb nand-ecc-engine nand-ecc-step-size nand-ecc-strength nand-on-flash-bbt reg" \
 		"$(props "$CHIP")"
 	expect "only child node is partitions" "partitions" "$(subnodes "$CHIP")"
+
+	section "CPU supply $DCDC2"
+
+	local ramp hw stock_props
+	ramp=$(get u "$DCDC2" regulator-ramp-delay)
+	expect "regulator-ramp-delay (uV/us)" "$VDD_CPU_RAMP" "$ramp"
+	expect "regulator-ramp-delay absent in the stock DTB (added, not overridden)" "<absent>" \
+		"$(get u "$DCDC2" regulator-ramp-delay "$STOCK")"
+	expect "regulator-name (unchanged)" "vdd-cpu" "$(get s "$DCDC2" regulator-name)"
+	expect "dcdc2 is the cpu-supply of $CPU0" "$(phandle "$DCDC2")" "$(get x "$CPU0" cpu-supply)"
+	stock_props=$( (fdtget -p "$STOCK" "$DCDC2"; echo regulator-ramp-delay) | LC_ALL=C sort |
+		tr '\n' ' ' | sed 's/ $//')
+	expect "properties: the stock ones + regulator-ramp-delay" "$stock_props" "$(props "$DCDC2")"
+	# 6.12 waits a settling time only when no ramp delay is set
+	# (_regulator_set_voltage_time()): one next to it would be ignored.
+	expect "no regulator-settling-time-* (6.12 ignores it next to a ramp delay)" "" \
+		"$(props "$DCDC2" | tr ' ' '\n' | grep '^regulator-settling-time' | paste -sd' ' -)"
+	# axp20x_set_ramp_delay(): 1..800 -> 800, 801..1600 -> 1600, else -EINVAL
+	if [[ $ramp =~ ^[0-9]+$ ]] && ((ramp >= 1 && ramp <= 1600)); then
+		if ((ramp > 800)); then hw=1600; else hw=800; fi
+		pass "axp20x accepts $ramp uV/us (1..1600): hardware ramp $hw uV/us"
+		expect "AXP209 reg 0x25 after boot (bit 2 ramp on, bit 0 rate)" "$VDD_CPU_REG25" \
+			"$(printf '0x%02x' $((0x04 | (hw == 800))))"
+	else
+		fail "axp20x rejects regulator-ramp-delay '$ramp' (must be 1..1600): no AXP209 regulator would register"
+	fi
+	# OPP v1 table of cpu@0: max - min voltage over all OPPs, and clock-latency;
+	# cpufreq-dt's transition latency = clock-latency + ceil(dV / ramp) us.
+	local ops lat
+	ops=$(get u "$CPU0" operating-points)
+	lat=$(get u "$CPU0" clock-latency)
+	if [[ $ramp =~ ^[0-9]+$ ]] && ((ramp > 0)) && [ "$ops" != "<absent>" ] && [ "$lat" != "<absent>" ]; then
+		expect "cpuinfo_transition_latency on the board (ns)" "$VDD_CPU_LATENCY_NS" \
+			"$(awk -v r="$ramp" -v l="$lat" '{ min = $2; max = $2
+				for (i = 2; i <= NF; i += 2) { if ($i < min) min = $i; if ($i > max) max = $i }
+				printf "%d", l + int((max - min + r - 1) / r) * 1000 }' <<<"$ops")"
+	else
+		fail "$CPU0: no operating-points or clock-latency to compute the transition latency from"
+	fi
 
 	section "partitions $PARTS"
 
@@ -539,6 +594,7 @@ print(" ".join(p["name"] for p in d["partitions"] if
 		fdtput -d "$out/reverted.dtb" "$NFC" "$p" 2>/dev/null
 	done
 	fdtput -t s "$out/reverted.dtb" "$NFC" status "$(get s "$NFC" status "$STOCK")"
+	fdtput -d "$out/reverted.dtb" "$DCDC2" regulator-ramp-delay 2>/dev/null
 	if diff -u <(decompile "$STOCK") <(decompile "$out/reverted.dtb") >"$out/collateral.diff"; then
 		pass "no other node or property of the stock DTB is changed"
 	else
@@ -575,10 +631,10 @@ print(" ".join(p["name"] for p in d["partitions"] if
 		fail "dt-validate reports new errors (see $(rel "$out/validate.diff"))"
 		sed 's/^/      /' "$out/validate.diff"
 	fi
-	if grep -qE 'nand|ctnand|partition' "$out/validate-merged.log"; then
-		fail "dt-validate mentions the NAND nodes (see $(rel "$out/validate-merged.log"))"
+	if grep -qE 'nand|ctnand|partition|dcdc2|ramp' "$out/validate-merged.log"; then
+		fail "dt-validate mentions the NAND nodes or dcdc2 (see $(rel "$out/validate-merged.log"))"
 	else
-		pass "dt-validate: controller, chip, partitions and pin groups are clean"
+		pass "dt-validate: controller, chip, partitions, pin groups and dcdc2 are clean"
 	fi
 }
 
